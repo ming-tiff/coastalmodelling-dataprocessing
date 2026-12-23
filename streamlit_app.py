@@ -1135,7 +1135,7 @@ ss.setdefault("points", [])
 ss.setdefault("last_click", None)
 
 
-def add_point(lat, lon, grids, mode):
+def add_point(lat, lon, grids, mode, target="Wind + wave"):
     if mode == "Single":
         ss.points = []
     if len(ss.points) >= len(POINT_COLORS):
@@ -1147,12 +1147,30 @@ def add_point(lat, lon, grids, mode):
     while f"P{n}" in used_names:
         n += 1
     color = next(c for c in POINT_COLORS if c not in used_colors)
-    p = {"name": f"P{n}", "click_lat": lat, "click_lon": lon, "color": color}
+    use = {"wind": target in ("Wind + wave", "Wind only"), "wave": target in ("Wind + wave", "Wave only")}
+    p = {"name": f"P{n}", "click_lat": lat, "click_lon": lon, "color": color, "use": use}
     for key, g in grids.items():
         p[key] = nearest(g["points"], lat, lon)
-    ref = p.get("wind") or p.get("wave")  # marker sits on the wind cell if available
+    if not use["wind"] and "wave" in grids:
+        p.pop("wind", None)
+    if not use["wave"] and "wind" in grids and "wave" in grids:
+        p.pop("wave", None)
+    ref = p.get("wind") if use["wind"] else (p.get("wave") or p.get("wind"))
     p["lat"], p["lon"] = ref["lat"], ref["lon"]
     ss.points.append(p)
+
+
+def uses(p, kind):
+    return p.get("use", {"wind": True, "wave": True}).get(kind, True)
+
+
+def cell_of(p, kind):
+    """Grid cell used for this point in the wind or wave dataset (None if not used)."""
+    if not uses(p, kind):
+        return None
+    if kind == "wind":
+        return p.get("wind")
+    return p.get("wave") or p.get("wind")  # same-file case: one grid
 
 
 # ----------------------------------------------------------------------------------
@@ -1301,11 +1319,16 @@ page1, page2, page3 = st.tabs(["🗺️ Data & point selection", "📈 Time seri
 with page1:
     left, right = st.columns([1, 1], gap="large")
     with left:
-        c1, c2, c3 = st.columns([1.3, 1, 1])
+        c0, c1, c2, c3 = st.columns([1.5, 1.1, 0.8, 0.9])
+        targets = (["Wind + wave", "Wind only", "Wave only"] if ("wind" in datasets and "wave" in datasets)
+                   else (["Wind only"] if "wind" in datasets else ["Wave only"]))
+        target = c0.selectbox("Click selects", targets,
+                              help="Wind only → the point appears only on the wind map; "
+                                   "Wave only → only on the wave map.")
         sel_mode = c1.radio("Click mode", ["Single", "Multiple"], horizontal=True,
                             help="Single replaces the point on each click; Multiple adds points (max 10).")
         show_grid = c2.checkbox("Show grid", True)
-        if c3.button("🗑️ Clear points", width="stretch"):
+        if c3.button("🗑️ Clear", width="stretch"):
             ss.points = []
             st.rerun()
         m = make_folium_map(grids, ss.points, show_grid=show_grid, max_pts=2000)
@@ -1318,7 +1341,7 @@ with page1:
             sig = (round(click["lat"], 7), round(click["lng"], 7))
             if sig != ss.last_click:
                 ss.last_click = sig
-                add_point(click["lat"], click["lng"], grids, sel_mode)
+                add_point(click["lat"], click["lng"], grids, sel_mode, target)
                 st.rerun()
         st.caption("Click the map: the nearest NetCDF grid cell is selected. Wind grid = blue, wave grid = teal.")
 
@@ -1329,10 +1352,11 @@ with page1:
                 cols = st.columns([0.25, 4, 0.9])
                 cols[0].markdown(f"<div style='width:16px;height:16px;border-radius:50%;background:{p['color']};"
                                  f"border:2px solid #333;margin-top:10px'></div>", unsafe_allow_html=True)
-                lines = [f"**{fmt_coord(p['lat'], p['lon'])}** · {p['name']} · clicked {p['click_lat']:.4f}, {p['click_lon']:.4f}"]
+                tag = " + ".join(k.title() for k in ("wind", "wave") if uses(p, k) and k in datasets)
+                lines = [f"**{p['name']}** · {tag} · clicked {p['click_lat']:.4f}, {p['click_lon']:.4f}"]
                 for key, icon in (("wind", "💨"), ("wave", "🌊")):
-                    if key in p:
-                        q = p[key]
+                    q = cell_of(p, key) if key in datasets else None
+                    if q:
                         lines.append(f"{icon} {q['lat']:.4f}, {q['lon']:.4f} · (j,i)=({q['grid_j']},{q['grid_i']}) · "
                                      f"{q['dist_km']:.2f} km")
                 cols[1].markdown("  \n".join(lines))
@@ -1348,7 +1372,7 @@ with page1:
             mlon = b.number_input("Longitude", -180.0, 360.0, float(ref_pts.longitude.mean()), format="%.5f")
             c.write("")
             if c.button("Add", width="stretch"):
-                add_point(mlat, mlon, grids, sel_mode)
+                add_point(mlat, mlon, grids, sel_mode, target)
                 st.rerun()
 
         st.subheader("📄 File info")
@@ -1451,8 +1475,9 @@ if wind_cfg is None and wave_cfg is None:
 wave_grid_key = "wave" if "wave" in grids else "wind"
 results = []
 for p in ss.points:
-    wcell = (p["wind"]["grid_j"], p["wind"]["grid_i"]) if "wind" in p and "wind" in datasets else None
-    vcell = (p[wave_grid_key]["grid_j"], p[wave_grid_key]["grid_i"]) if wave_grid_key in p and "wave" in datasets else None
+    cw, cv = cell_of(p, "wind"), cell_of(p, "wave")
+    wcell = (cw["grid_j"], cw["grid_i"]) if cw and "wind" in datasets else None
+    vcell = (cv["grid_j"], cv["grid_i"]) if cv and "wave" in datasets else None
     try:
         ts = compute_point(wind_cfg, wave_cfg, paths.get("wind"), paths.get("wave"), wcell, vcell,
                            grids["wind"]["spatial_dims"] if "wind" in grids else None,
@@ -1613,7 +1638,8 @@ with page3:
                 default_pad = float(np.clip(max(np.ptp([x["point"]["lat"] for x in results]),
                                                 np.ptp([x["point"]["lon"] for x in results])) * 111 * 0.35, 10, 500))
             pad_km = st.slider("Margin around points (km)", 2.0, 500.0, float(round(default_pad)), step=1.0)
-            auto = auto_extent([x["point"] for x in results], pad_km)
+            drawn = [cell_of(x["point"], k) for x in results for k in kinds if x.get(f"{k}_rose") is not None]
+            auto = auto_extent([c for c in drawn if c] or [x["point"] for x in results], pad_km)
             if ext_mode == "Manual":
                 a, b = st.columns(2)
                 lat0 = a.number_input("South (lat min)", -85.0, 85.0, round(auto[0], 3), format="%.3f")
@@ -1654,14 +1680,23 @@ with page3:
         with st.expander("📍 Selected point labels"):
             label_fmt = st.radio("Default label", ["Coordinates (decimal)", "Coordinates (DMS)", "Point ID"],
                                  horizontal=True)
+            def _default_label(x, k):
+                c = cell_of(x["point"], k)
+                if c is None or x.get(f"{k}_rose") is None:
+                    return "—"
+                if label_fmt == "Point ID":
+                    return x["point"]["name"]
+                return fmt_coord(c["lat"], c["lon"], "DMS" if "DMS" in label_fmt else "Decimal")
             base = pd.DataFrame([{
                 "Point": x["point"]["name"],
-                "Label": (x["point"]["name"] if label_fmt == "Point ID" else
-                          fmt_coord(x["point"]["lat"], x["point"]["lon"], "DMS" if "DMS" in label_fmt else "Decimal")),
+                "Wind label": _default_label(x, "wind"),
+                "Wave label": _default_label(x, "wave"),
                 "Position": "Right"} for x in results])
+            st.caption("Each map uses its own grid point, so wind and wave labels show their own coordinates. "
+                       "'—' = point not on that map.")
             point_labels = st.data_editor(
                 base, hide_index=True, width="stretch", key=f"plabels_{label_fmt}_{len(results)}",
-                disabled=["Point"],
+                disabled=["Point"] + [f"{k.title()} label" for k in ("wind", "wave") if k not in kinds],
                 column_config={"Position": st.column_config.SelectboxColumn(
                     options=["Right", "Left", "Above", "Below", "Upper right", "Lower right", "Hidden"])})
             a, b = st.columns(2)
@@ -1847,10 +1882,16 @@ with page3:
     with fig_col:
         with st.spinner("Drawing maps…"):
             for k in kinds:
-                rose_items = [{"lat": x["point"]["lat"], "lon": x["point"]["lon"], "color": x["point"]["color"],
-                               "label": lbl.loc[x["point"]["name"], "Label"],
-                               "label_pos": lbl.loc[x["point"]["name"], "Position"], "rose": x.get(f"{k}_rose")}
-                              for x in results]
+                rose_items = []
+                for x in results:
+                    c = cell_of(x["point"], k)
+                    if c is None or x.get(f"{k}_rose") is None:
+                        continue  # this point is not part of this map
+                    lab = lbl.loc[x["point"]["name"], f"{k.title()} label"]
+                    rose_items.append({"lat": c["lat"], "lon": c["lon"], "color": x["point"]["color"],
+                                       "label": "" if lab == "—" else lab,
+                                       "label_pos": lbl.loc[x["point"]["name"], "Position"],
+                                       "rose": x[f"{k}_rose"]})
                 opts = dict(base_opts, title=titles[k], scheme=schemes[k], class_title=class_titles[k])
                 try:
                     figm = make_report_map(rose_items, opts, layers, boundary)
