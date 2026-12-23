@@ -1,1 +1,11 @@
-streamlit>=1.26.0
+streamlit>=1.45
+streamlit-folium>=0.22
+folium>=0.17
+xarray>=2024.1
+netCDF4
+h5netcdf
+numpy
+pandas
+plotly>=5.24
+matplotlib
+openpyxl
