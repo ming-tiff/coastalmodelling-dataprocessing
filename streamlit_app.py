@@ -1164,6 +1164,18 @@ def uses(p, kind):
     return p.get("use", {"wind": True, "wave": True}).get(kind, True)
 
 
+def set_point_use(p, use, grids):
+    """Change which datasets (maps) a point belongs to, re-finding grid cells if needed."""
+    p["use"] = dict(use)
+    for key, g in grids.items():
+        if key not in p:
+            p[key] = nearest(g["points"], p["click_lat"], p["click_lon"])
+    ref = cell_of(p, "wind") or cell_of(p, "wave")
+    p["lat"], p["lon"] = ref["lat"], ref["lon"]
+    for k in ("wind", "wave"):  # forget stale widget state so checkboxes show the new value
+        ss.pop(f"use{'w' if k == 'wind' else 'v'}_{p['name']}", None)
+
+
 def cell_of(p, kind):
     """Grid cell used for this point in the wind or wave dataset (None if not used)."""
     if not uses(p, kind):
@@ -1348,8 +1360,9 @@ with page1:
     with right:
         st.subheader("📍 Selected points")
         if ss.points:
+            both = "wind" in datasets and "wave" in datasets
             for idx, p in enumerate(list(ss.points)):
-                cols = st.columns([0.25, 4, 0.9])
+                cols = st.columns([0.25, 3.4, 0.75, 0.75, 0.6]) if both else st.columns([0.25, 4, 0.6])
                 cols[0].markdown(f"<div style='width:16px;height:16px;border-radius:50%;background:{p['color']};"
                                  f"border:2px solid #333;margin-top:10px'></div>", unsafe_allow_html=True)
                 tag = " + ".join(k.title() for k in ("wind", "wave") if uses(p, k) and k in datasets)
@@ -1360,7 +1373,18 @@ with page1:
                         lines.append(f"{icon} {q['lat']:.4f}, {q['lon']:.4f} · (j,i)=({q['grid_j']},{q['grid_i']}) · "
                                      f"{q['dist_km']:.2f} km")
                 cols[1].markdown("  \n".join(lines))
-                if cols[2].button("✖", key=f"rm_{p['name']}", help=f"Remove {p['name']}"):
+                if both:
+                    new_use = {"wind": cols[2].checkbox("💨 Wind", uses(p, "wind"), key=f"usew_{p['name']}",
+                                                        help="Show this point on the wind map"),
+                               "wave": cols[3].checkbox("🌊 Wave", uses(p, "wave"), key=f"usev_{p['name']}",
+                                                        help="Show this point on the wave map")}
+                    if new_use != {"wind": uses(p, "wind"), "wave": uses(p, "wave")}:
+                        if not any(new_use.values()):
+                            st.warning(f"{p['name']} must be on at least one map.")
+                        else:
+                            set_point_use(p, new_use, grids)
+                            st.rerun()
+                if cols[-1].button("✖", key=f"rm_{p['name']}", help=f"Remove {p['name']}"):
                     ss.points.pop(idx)
                     st.rerun()
         else:
@@ -1906,6 +1930,10 @@ with page3:
             with col:
                 st.markdown(f"##### {'🌬️ Wind' if k == 'wind' else '🌊 Wave'} map")
                 st.image(png, width="stretch")
+                on_map = [x["point"]["name"] for x in results
+                          if cell_of(x["point"], k) is not None and x.get(f"{k}_rose") is not None]
+                st.caption(f"Points on this map: {', '.join(on_map) or 'none'} — change with the 💨/🌊 boxes "
+                           f"on the first page.")
                 d1, d2 = st.columns(2)
                 d1.download_button(f"🖼️ {k.title()} map PNG", png, f"{k}_rose_map.png", "image/png",
                                    type="primary", width="stretch", key=f"dlpng_{k}")
