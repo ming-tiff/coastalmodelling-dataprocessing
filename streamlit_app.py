@@ -51,6 +51,8 @@ WIND_V_CANDIDATES = ["v10", "v10m", "vwnd", "v", "northward_wind", "v_wind", "va
 WIND_SPD_CANDIDATES = ["wind_speed", "ws", "wspd", "si10", "ws10"]
 WIND_DIR_CANDIDATES = ["wind_direction", "wd", "wdir", "wind_dir"]
 WAVE_HS_CANDIDATES = ["swh", "hs", "vhm0", "hm0", "significant_wave_height", "wave_height", "shww"]
+WAVE_TM_CANDIDATES = ["mwp", "mp2", "tm02", "vtm02", "vtm10", "t02", "tm01", "tm", "mean_wave_period",
+                      "pp1d", "vtpk", "tpeak", "peak_wave_period", "wave_period"]
 WAVE_DIR_CANDIDATES = ["mwd", "dir", "vmdr", "mean_wave_direction", "wave_direction", "dp", "mdww"]
 
 
@@ -359,6 +361,11 @@ def build_excel(results, meta_rows):
                     continue
                 sheet = f"{name}_{kind}_rose"
                 out = tab.copy()
+                rose = r.get(f"{kind}_rose")
+                if rose is not None and rose["calm"] is not None:
+                    calm_row = pd.Series(np.nan, index=out.columns)
+                    calm_row["Total %"] = rose["calm_pct"]
+                    out.loc[f"Calm (< {rose['calm']:g})"] = calm_row
                 out.loc["Total %"] = out.sum(axis=0)
                 out.round(3).to_excel(xw, sheet_name=sheet, startrow=2)
                 ws = xw.sheets[sheet]
@@ -994,6 +1001,101 @@ def make_report_map(rose_items, opts, layers, boundary):
     return fig
 
 
+UNIT_TITLES = {"wind": "Wind speed (m/s)", "wave": "Significant wave height (m)"}
+
+
+def rose_frame(rose, nsector):
+    df = pd.DataFrame(rose["table"], index=sector_labels(nsector), columns=rose["labels"])
+    df.index.name = "Direction (from)"
+    df["Total %"] = df.sum(axis=1)
+    return df
+
+
+def legend_entries(rose, scheme):
+    colors = class_colors(scheme, len(rose["labels"]))
+    items = list(zip(rose["labels"], colors))[::-1]  # "Above …" at the top
+    if rose["calm"] is not None:
+        items.append((f"Below {rose['calm']:g} (calm)", "#ffffff"))
+    return items, colors
+
+
+def plotly_calm_rose(rose, title, scheme, unit_title, height=470):
+    tab, labels = rose["table"], rose["labels"]
+    _, colors = legend_entries(rose, scheme)
+    n = tab.shape[0]
+    theta = np.arange(n) * 360.0 / n
+    names = sector_labels(n)
+    fig = go.Figure()
+    if rose["calm"] is not None:  # legend-only entry for calm (drawn first → listed last)
+        fig.add_trace(go.Barpolar(r=[0], theta=[0], name=f"Below {rose['calm']:g} (calm)", marker_color="white",
+                                  marker_line_color="#333", marker_line_width=1, hoverinfo="skip"))
+    for k, (lab, col) in enumerate(zip(labels, colors)):
+        fig.add_trace(go.Barpolar(
+            r=tab[:, k], theta=theta, name=lab, marker_color=col, marker_line_color="#1f3b73", marker_line_width=0.6,
+            customdata=np.stack([names, np.round(tab.sum(axis=1), 2)], axis=1),
+            hovertemplate="<b>%{customdata[0]}</b><br>" + lab + ": %{r:.2f}%<br>Sector total: %{customdata[1]}%<extra></extra>"))
+    hole = 0.3 if rose["calm"] is not None else 0.04
+    fig.update_layout(
+        title=dict(text=title, x=0.4, xanchor="center", font=dict(size=14)),
+        barmode="stack", bargap=0.04, height=height, paper_bgcolor="white",
+        legend=dict(title=dict(text=unit_title), x=0.83, y=0.5, yanchor="middle", traceorder="reversed",
+                    font=dict(size=10)),
+        polar=dict(hole=hole, domain=dict(x=[0, 0.8], y=[0, 1]), bgcolor="white",
+                   angularaxis=dict(rotation=90, direction="clockwise", tickmode="array",
+                                    tickvals=[0, 45, 90, 135, 180, 225, 270, 315],
+                                    ticktext=["N", "NE", "E", "SE", "S", "SW", "W", "NW"], gridcolor="#ddd"),
+                   radialaxis=dict(ticksuffix="%", angle=90, tickangle=90, gridcolor="#ddd", tickfont=dict(size=9))),
+        margin=dict(l=30, r=20, t=60, b=40))
+    if rose["calm"] is not None:
+        fig.add_annotation(x=0.4, y=0.5, xref="paper", yref="paper", showarrow=False,
+                           text=f"<b>Calm<br>{rose['calm_pct']:.2f}%</b>", font=dict(size=14, color="#111"))
+    fig.add_annotation(x=0.4, y=-0.08, xref="paper", yref="paper", showarrow=False, font=dict(size=10, color="#555"),
+                       text=f"N = {rose['n']:,} · direction coming FROM · {n} sectors")
+    return fig
+
+
+def mpl_calm_rose_png(rose, title, scheme, unit_title, nsector=16):
+    from matplotlib.patches import Patch
+    tab = rose["table"]
+    items, colors = legend_entries(rose, scheme)
+    n = tab.shape[0]
+    theta = np.radians(np.arange(n) * 360.0 / n)
+    rmax = max(tab.sum(axis=1).max(), 1e-6)
+    hole = 0.3 if rose["calm"] is not None else 0.0
+    r0 = rmax * hole / (1 - hole)
+    fig = plt.figure(figsize=(9, 7.6))
+    ax = fig.add_axes([0.04, 0.06, 0.66, 0.8], projection="polar")
+    ax.set_theta_zero_location("N")
+    ax.set_theta_direction(-1)
+    bottom = np.full(n, r0)
+    for k, col in enumerate(colors):
+        ax.bar(theta, tab[:, k], width=2 * np.pi / n * 0.95, bottom=bottom, color=col, edgecolor="#1f3b73",
+               linewidth=0.5, zorder=3)
+        bottom = bottom + tab[:, k]
+    ax.set_ylim(0, r0 + rmax * 1.05)
+    step = nice_length(rmax / 4)
+    ticks = np.arange(step, rmax * 1.05, step)
+    ax.set_yticks(r0 + ticks)
+    ax.set_yticklabels([f"{t:g}%" for t in ticks], fontsize=8, color="#444")
+    ax.set_rlabel_position(22.5)
+    ax.set_xticks(np.radians(np.arange(0, 360, 45)))
+    ax.set_xticklabels(["N", "NE", "E", "SE", "S", "SW", "W", "NW"], fontsize=11)
+    ax.grid(color="#ccc", linewidth=0.6)
+    if r0 > 0:
+        tt = np.linspace(0, 2 * np.pi, 200)
+        ax.fill(tt, np.full_like(tt, r0), color="white", zorder=4)
+        ax.plot(tt, np.full_like(tt, r0), color="#333", lw=1, zorder=5)
+        ax.text(0, 0, f"Calm\n{rose['calm_pct']:.2f}%", ha="center", va="center", fontsize=13, fontweight="bold",
+                zorder=6)
+    handles = [Patch(facecolor=c, edgecolor="#333", lw=0.6, label=l) for l, c in items]
+    fig.legend(handles=handles, title=unit_title, loc="center left", bbox_to_anchor=(0.73, 0.47), fontsize=10,
+               title_fontsize=10.5, frameon=True, edgecolor="#888")
+    fig.text(0.37, 0.95, title, ha="center", va="top", fontsize=13, fontweight="bold")
+    fig.text(0.37, 0.015, f"N = {rose['n']:,} samples · direction coming FROM · {n} sectors", ha="center",
+             fontsize=9, color="#555")
+    return fig_to_png(fig, dpi=200)
+
+
 def fig_to_png(fig, dpi=200):
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=dpi, bbox_inches="tight", facecolor="white")
@@ -1006,7 +1108,8 @@ def timeseries_png(ts, title, color):
         ("wind_speed (m/s)", "Wind speed (m/s)", "line"),
         ("wind_dir_from (deg)", "Wind dir. from (°)", "dot"),
         ("wave_Hs (m)", "Hs (m)", "line"),
-        ("wave_dir_from (deg)", "Wave dir. from (°)", "dot")) if c in ts]
+        ("wave_dir_from (deg)", "Wave dir. from (°)", "dot"),
+        ("wave_Tm (s)", "Mean period Tm (s)", "line")) if c in ts]
     fig, axes = plt.subplots(len(panels), 1, figsize=(12, 2.3 * len(panels) + 0.6), sharex=True, squeeze=False)
     for ax, (c, lab, kind) in zip(axes[:, 0], panels):
         if kind == "line":
@@ -1143,13 +1246,19 @@ with st.sidebar:
         cfg["wave_dir"] = st.selectbox("Wave direction", vars_, index=vars_.index(gd) if gd else 0)
         cfg["wave_dir_conv"] = st.radio("Source wave direction convention", ["from", "to"], horizontal=True,
                                         help="ERA5 'mwd' and CMEMS 'VMDR' are 'coming from'.")
+        gt = guess_var(ds, WAVE_TM_CANDIDATES)
+        cfg["wave_tm"] = st.selectbox("Mean wave period", vars_, index=vars_.index(gt) if gt else 0,
+                                      help="ERA5: mwp (mean wave period). CMEMS: VTM02 / VTM10. "
+                                           "Peak period (ERA5 pp1d, CMEMS VTPK) can also be chosen.")
 
     st.header("3 · Rose settings")
     nsector = st.select_slider("Direction sectors", options=[8, 12, 16, 24, 36], value=16)
-    wind_bins_txt = st.text_input("Wind speed bins (m/s)", "0, 2, 4, 6, 8, 10, 15, 20")
-    wave_bins_txt = st.text_input("Wave height bins (m)", "0, 0.5, 1, 1.5, 2, 2.5, 3, 4, 5")
-    wind_scale = st.selectbox("Wind colours", ["Viridis", "Plasma", "Blues", "YlGnBu", "Turbo"], index=0)
-    wave_scale = st.selectbox("Wave colours", ["Blues", "YlGnBu", "Viridis", "Plasma", "Turbo"], index=0)
+    use_calm = st.checkbox("Calm centre (values below the first class)", True,
+                           help="Shows 'Calm xx%' in a white circle in the middle of the rose.")
+    wind_bins_txt = st.text_input("Wind speed classes (m/s) — first = calm limit", "2, 4, 6, 8, 10, 12, 14, 16")
+    wave_bins_txt = st.text_input("Wave height classes (m) — first = calm limit", "0.25, 0.5, 1, 1.5, 2, 2.5, 3")
+    wind_scale = st.selectbox("Wind colours", COLOR_SCHEMES, index=0)
+    wave_scale = st.selectbox("Wave colours", COLOR_SCHEMES, index=0)
 
 
 def parse_bins(txt):
@@ -1301,8 +1410,12 @@ def compute_point(wind_cfg, wave_cfg, path_wind, path_wave, wind_cell, wave_cell
         j, i = wave_cell
         h = extract_series(path_wave, wave_cfg["hs"], sd_wave, j, i)
         d = extract_series(path_wave, wave_cfg["dir"], sd_wave, j, i)
-        frames.append(pd.DataFrame({"wave_Hs (m)": h.values,
-                                    "wave_dir_from (deg)": to_from(d.values, wave_cfg["conv"])}, index=h.index))
+        wf = pd.DataFrame({"wave_Hs (m)": h.values,
+                           "wave_dir_from (deg)": to_from(d.values, wave_cfg["conv"])}, index=h.index)
+        if wave_cfg.get("tm"):
+            t = extract_series(path_wave, wave_cfg["tm"], sd_wave, j, i)
+            wf["wave_Tm (s)"] = t.values if len(t) == len(wf) else t.reindex(wf.index).values
+        frames.append(wf)
     if not frames:
         return None
     ts = pd.concat(frames, axis=1).sort_index()
@@ -1311,8 +1424,8 @@ def compute_point(wind_cfg, wave_cfg, path_wind, path_wave, wind_cell, wave_cell
 
 
 @st.cache_data(show_spinner=False)
-def rose_png_cached(tab, title, cmap):
-    return matplotlib_rose_png(tab, title, cmap)
+def rose_png_cached(rose, title, scheme, unit_title, nsector):
+    return mpl_calm_rose_png(rose, title, scheme, unit_title, nsector)
 
 
 @st.cache_data(show_spinner=False)
@@ -1328,7 +1441,8 @@ if "wind" in datasets:
         wind_cfg = {"mode": cfg["wind_mode"], "spd": cfg["wind_spd"], "dir": cfg["wind_dir"], "conv": cfg["wind_dir_conv"]}
 wave_cfg = None
 if "wave" in datasets and NONE not in (cfg["wave_hs"], cfg["wave_dir"]):
-    wave_cfg = {"hs": cfg["wave_hs"], "dir": cfg["wave_dir"], "conv": cfg["wave_dir_conv"]}
+    wave_cfg = {"hs": cfg["wave_hs"], "dir": cfg["wave_dir"], "conv": cfg["wave_dir_conv"],
+                "tm": None if cfg.get("wave_tm", NONE) == NONE else cfg["wave_tm"]}
 
 if wind_cfg is None and wave_cfg is None:
     st.warning("Choose the wind and/or wave variables in the sidebar.")
@@ -1347,10 +1461,14 @@ for p in ss.points:
         st.error(f"{p['name']}: extraction failed — {e}")
         continue
     r = {"name": p["name"], "point": p, "timeseries": ts}
-    if "wind_speed (m/s)" in ts:
-        r["wind_table"], r["wind_n"] = rose_table(ts["wind_dir_from (deg)"], ts["wind_speed (m/s)"], wind_bins, nsector, "m/s")
-    if "wave_Hs (m)" in ts:
-        r["wave_table"], r["wave_n"] = rose_table(ts["wave_dir_from (deg)"], ts["wave_Hs (m)"], wave_bins, nsector, "m")
+    for kind, dcol, mcol, edges_k in (("wind", "wind_dir_from (deg)", "wind_speed (m/s)", wind_bins),
+                                      ("wave", "wave_dir_from (deg)", "wave_Hs (m)", wave_bins)):
+        if mcol in ts:
+            rose = calm_rose(ts[dcol], ts[mcol], edges_k, nsector, use_calm)
+            if rose is not None:
+                r[f"{kind}_rose"] = rose
+                r[f"{kind}_table"] = rose_frame(rose, nsector)
+                r[f"{kind}_n"] = rose["n"]
     results.append(r)
 
 if not results:
@@ -1393,14 +1511,16 @@ with page2:
     with left:
         st.markdown("#### 📈 Time series")
         for col, label, dcol in (("wind_speed (m/s)", "Wind speed (m/s)", "wind_dir_from (deg)"),
-                                 ("wave_Hs (m)", "Significant wave height Hs (m)", "wave_dir_from (deg)")):
+                                 ("wave_Hs (m)", "Significant wave height Hs (m)", "wave_dir_from (deg)"),
+                                 ("wave_Tm (s)", "Mean wave period Tm (s)", None)):
             if col not in ts:
                 continue
             fig = go.Figure()
             fig.add_trace(go.Scatter(x=ts.index, y=ts[col], name=label, line=dict(width=1, color=r["point"]["color"])))
-            fig.add_trace(go.Scatter(x=ts.index, y=ts[dcol], name="Direction from (°)", yaxis="y2", mode="markers",
-                                     marker=dict(size=2, color="#888"), visible="legendonly"))
-            fig.update_layout(height=330, hovermode="x unified",
+            if dcol:
+                fig.add_trace(go.Scatter(x=ts.index, y=ts[dcol], name="Direction from (°)", yaxis="y2", mode="markers",
+                                         marker=dict(size=2, color="#888"), visible="legendonly"))
+            fig.update_layout(height=300, hovermode="x unified", showlegend=True,
                               yaxis=dict(title=label),
                               yaxis2=dict(title="Direction (°)", overlaying="y", side="right", range=[0, 360], showgrid=False),
                               legend=dict(orientation="h", x=0, y=1.02, xanchor="left", yanchor="bottom"),
@@ -1417,9 +1537,7 @@ with page2:
             tab = r.get(f"{kind}_table")
             if tab is None:
                 continue
-            fig = plotly_rose(tab, site_title(kind.title(), r["point"]), scale)
-            fig.update_layout(height=430, margin=dict(l=30, r=30, t=60, b=30),
-                              legend=dict(x=1.0, y=0.5, font=dict(size=10)))
+            fig = plotly_calm_rose(r[f"{kind}_rose"], site_title(kind.title(), r["point"]), scale, UNIT_TITLES[kind])
             st.plotly_chart(fig, width="stretch")
             st.caption(f"N = {r[f'{kind}_n']:,} samples · direction coming FROM · {nsector} sectors")
             with st.expander(f"{kind.title()} frequency table (%)"):
@@ -1432,8 +1550,9 @@ with page2:
     with st.spinner("Preparing export files…"):
         for x in results:
             for kind, scale in (("wind", wind_scale), ("wave", wave_scale)):
-                if x.get(f"{kind}_table") is not None:
-                    x[f"{kind}_png"] = rose_png_cached(x[f"{kind}_table"], site_title(kind.title(), x["point"]), mpl_cmap(scale))
+                if x.get(f"{kind}_rose") is not None:
+                    x[f"{kind}_png"] = rose_png_cached(x[f"{kind}_rose"], site_title(kind.title(), x["point"]), scale,
+                                                       UNIT_TITLES[kind], nsector)
         ts_png = ts_png_cached(ts, f"Time series — {fmt_coord(r['point']['lat'], r['point']['lon'])}",
                                r["point"]["color"])
         xlsx = build_excel(results, point_meta())
@@ -1446,7 +1565,7 @@ with page2:
     e4.download_button("📊 Excel (all points)", xlsx, f"wind_wave_rose_{'_'.join(x['name'] for x in results)}.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", width="stretch")
     e5.download_button("🧾 CSV time series", ts.to_csv().encode(), f"timeseries_{tag}.csv", "text/csv", width="stretch")
-    st.caption("Excel sheets: Points · <P>_timeseries (U, V, speed, direction, Hs, wave direction) · "
+    st.caption("Excel sheets: Points · <P>_timeseries (U, V, speed, direction, Hs, wave direction, mean wave period) · "
                "<P>_wind_rose / <P>_wave_rose (frequency % + rose image), for every selected point.")
     with st.expander("Preview export images"):
         pc = st.columns(3)
@@ -1481,8 +1600,9 @@ ss.setdefault("layers_loaded", None)
 with page3:
     ctrl, fig_col = st.columns([1, 2.4], gap="large")
     with ctrl:
-        kinds = [k for k in ("wind", "wave") if any(f"{k}_table" in x and x[f"{k}_table"] is not None for x in results)]
-        kind = st.radio("Rose overlay", kinds, format_func=lambda k: f"{k.title()} rose", horizontal=True)
+        kinds = [k for k in ("wind", "wave") if any(x.get(f"{k}_rose") is not None for x in results)]
+        map_layout = st.radio("Maps", ["Side by side (wind left, wave right)", "One above the other"]) \
+            if len(kinds) == 2 else "single"
 
         # ---------------- Extent & layout ----------------
         with st.expander("🗺️ Extent, basemap & layout", expanded=True):
@@ -1503,7 +1623,9 @@ with page3:
                 extent = (min(lat0, lat1), max(lat0, lat1), min(lon0, lon1), max(lon0, lon1))
             else:
                 extent = auto
-            title = st.text_input("Map title (leave empty for none)", "")
+            a, b = st.columns(2)
+            titles = {"wind": a.text_input("Wind map title", "Wind Rose"),
+                      "wave": b.text_input("Wave map title", "Wave Rose")}
             a, b = st.columns(2)
             tick_style = a.radio("Grid labels", ["DMS", "Decimal"], horizontal=True)
             tick_iv = b.number_input("Grid interval (°, 0 = auto)", 0.0, 10.0, 0.0, step=0.25)
@@ -1511,13 +1633,7 @@ with page3:
 
         # ---------------- Roses ----------------
         with st.expander("🌹 Rose style"):
-            default_edges = "2, 4, 6, 8, 10, 12, 14, 16" if kind == "wind" else "0.25, 0.5, 1, 1.5, 2, 2.5, 3"
-            edges_txt = st.text_input(f"Class edges ({'m/s' if kind == 'wind' else 'm'}) — first edge = calm limit",
-                                      default_edges, key=f"edges_{kind}")
-            edges = parse_bins(edges_txt) or [2, 4, 6, 8]
-            use_calm = st.checkbox("Show calm centre (values below first edge)", True, key=f"calm_{kind}")
-            scheme = st.selectbox("Colour scheme", COLOR_SCHEMES, index=0, key=f"scheme_{kind}")
-            map_sectors = st.select_slider("Sectors", [8, 12, 16, 24, 36], value=nsector, key="map_sectors")
+            st.caption("Classes, calm limit, sectors and colours come from the sidebar (same as the roses on page 2).")
             a, b = st.columns(2)
             rose_size = a.slider("Rose size", 0.06, 0.45, 0.22 if len(results) == 1 else 0.17, 0.01)
             calm_hole = b.slider("Calm circle size", 0.0, 0.5, 0.28 if use_calm else 0.0, 0.02)
@@ -1528,9 +1644,9 @@ with page3:
             rose_outline = st.checkbox("Outer ring in point colour", False)
             show_calm_text = st.checkbox("Write 'Calm xx%' in the centre", True)
             calm_font = st.slider("Calm text size", 6, 14, 9)
-            class_title = st.text_input("Class legend title",
-                                        "Wind speed (m/s)" if kind == "wind" else "Significant wave height (m)",
-                                        key=f"ctitle_{kind}")
+            a, b = st.columns(2)
+            class_titles = {"wind": a.text_input("Wind legend title", UNIT_TITLES["wind"]),
+                            "wave": b.text_input("Wave legend title", UNIT_TITLES["wave"])}
             class_legend = st.selectbox("Class legend position",
                                         ["lower left", "lower right", "upper left", "upper right", "Hidden"], index=0)
 
@@ -1714,44 +1830,50 @@ with page3:
                 st.rerun()
             st.caption("Saves points of interest, text labels and lines so you can reuse them for the next map.")
 
-    # ---------------- Build & show the figure ----------------
+    # ---------------- Build & show the figures (wind left, wave right) ----------------
     lbl = point_labels.set_index("Point")
-    rose_items = []
-    for x in results:
-        ts = x["timeseries"]
-        dcol, mcol = ("wind_dir_from (deg)", "wind_speed (m/s)") if kind == "wind" else ("wave_dir_from (deg)", "wave_Hs (m)")
-        rose = calm_rose(ts[dcol], ts[mcol], edges, map_sectors, use_calm) if mcol in ts else None
-        rose_items.append({"lat": x["point"]["lat"], "lon": x["point"]["lon"], "color": x["point"]["color"],
-                           "label": lbl.loc[x["point"]["name"], "Label"],
-                           "label_pos": lbl.loc[x["point"]["name"], "Position"], "rose": rose})
-    opts = dict(extent=extent, basemap=style, title=title, tick_style=tick_style,
-                tick_interval=tick_iv or None, grid=grid, scheme=scheme, rose_size=rose_size, calm_hole=calm_hole,
-                opacity=opacity, bar_width=bar_width, bar_edge=bar_edge, common_scale=common_scale,
-                rose_outline=rose_outline, show_calm_text=show_calm_text, calm_font=calm_font,
-                class_title=class_title, class_legend=class_legend, label_font=label_font, label_color=label_color,
-                label_box=label_box, label_halo=label_halo, poi_font=poi_font, bottom_legend=bottom_legend,
-                points_in_legend=points_in_legend, legend_cols=legend_cols, north=north, fig_width=fig_width,
-                scale_pos=scale_pos)
+    base_opts = dict(extent=extent, basemap=style, tick_style=tick_style,
+                     tick_interval=tick_iv or None, grid=grid, rose_size=rose_size, calm_hole=calm_hole,
+                     opacity=opacity, bar_width=bar_width, bar_edge=bar_edge, common_scale=common_scale,
+                     rose_outline=rose_outline, show_calm_text=show_calm_text, calm_font=calm_font,
+                     class_legend=class_legend, label_font=label_font, label_color=label_color,
+                     label_box=label_box, label_halo=label_halo, poi_font=poi_font, bottom_legend=bottom_legend,
+                     points_in_legend=points_in_legend, legend_cols=legend_cols, north=north, fig_width=fig_width,
+                     scale_pos=scale_pos)
     layers = {"poi": poi, "text": texts, "lines": lines}
+    schemes = {"wind": wind_scale, "wave": wave_scale}
 
+    maps = {}
     with fig_col:
-        with st.spinner("Drawing map…"):
-            try:
-                figm = make_report_map(rose_items, opts, layers, boundary)
-                pdf = io.BytesIO()
-                figm.savefig(pdf, format="pdf", bbox_inches="tight", facecolor="white")
-                map_png = fig_to_png(figm, dpi=dpi)
-            except Exception as e:
-                st.error(f"Could not draw the map: {e}")
-                st.stop()
-        st.image(map_png, width="stretch")
-        d1, d2, d3 = st.columns(3)
-        d1.download_button("🖼️ Map PNG", map_png, f"{kind}_rose_map.png", "image/png", type="primary", width="stretch")
-        d2.download_button("📄 Map PDF", pdf.getvalue(), f"{kind}_rose_map.pdf", "application/pdf", width="stretch")
+        with st.spinner("Drawing maps…"):
+            for k in kinds:
+                rose_items = [{"lat": x["point"]["lat"], "lon": x["point"]["lon"], "color": x["point"]["color"],
+                               "label": lbl.loc[x["point"]["name"], "Label"],
+                               "label_pos": lbl.loc[x["point"]["name"], "Position"], "rose": x.get(f"{k}_rose")}
+                              for x in results]
+                opts = dict(base_opts, title=titles[k], scheme=schemes[k], class_title=class_titles[k])
+                try:
+                    figm = make_report_map(rose_items, opts, layers, boundary)
+                    pdf = io.BytesIO()
+                    figm.savefig(pdf, format="pdf", bbox_inches="tight", facecolor="white")
+                    maps[k] = (fig_to_png(figm, dpi=dpi), pdf.getvalue())
+                except Exception as e:
+                    st.error(f"Could not draw the {k} map: {e}")
+        side = map_layout.startswith("Side") and len(maps) == 2
+        cols = st.columns(2, gap="medium") if side else [st.container() for _ in maps]
+        for col, (k, (png, pdfb)) in zip(cols, maps.items()):
+            with col:
+                st.markdown(f"##### {'🌬️ Wind' if k == 'wind' else '🌊 Wave'} map")
+                st.image(png, width="stretch")
+                d1, d2 = st.columns(2)
+                d1.download_button(f"🖼️ {k.title()} map PNG", png, f"{k}_rose_map.png", "image/png",
+                                   type="primary", width="stretch", key=f"dlpng_{k}")
+                d2.download_button(f"📄 {k.title()} map PDF", pdfb, f"{k}_rose_map.pdf", "application/pdf",
+                                   width="stretch", key=f"dlpdf_{k}")
         export_map = make_folium_map(grids, ss.points, show_grid=False,
                                      center=[float(np.mean([p['lat'] for p in ss.points])),
                                              float(np.mean([((p['lon'] + 180) % 360) - 180 for p in ss.points]))], zoom=7)
-        d3.download_button("🌐 Interactive HTML map", export_map.get_root().render().encode(),
-                           "selected_points_map.html", "text/html", width="stretch")
-        st.caption("Tip: every change in the left panel redraws the map. Coordinates of any spot can be read "
-                   "by clicking the map on the first page.")
+        st.download_button("🌐 Interactive HTML map (selected points)", export_map.get_root().render().encode(),
+                           "selected_points_map.html", "text/html")
+        st.caption("Tip: every change in the left panel redraws both maps. Click the map on the first page to read "
+                   "the coordinates of any spot.")
