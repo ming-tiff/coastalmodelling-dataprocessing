@@ -10,7 +10,8 @@
 #  Pages:
 #   1. Data & point selection — square map (left) + file info / selected points (right)
 #   2. Time series & roses    — time series (left) + wind/wave roses (right) + PNG/Excel export
-#   3. Mapping                — basemap, north arrow, scale bar, legend (selected points only),
+#   3. Mapping                — report-style map: basemap, north arrow, scale bar, legends, POIs, text,
+#                               lines, administrative boundaries + labels (all editable),
 #                               rose plots overlaid on the selected points; PNG/PDF export
 #
 # Run:  streamlit run app.py
@@ -273,8 +274,7 @@ def legend_control(points):
     rows = "".join(
         f"<div style='margin:2px 0'><span style='display:inline-block;width:12px;height:12px;"
         f"border-radius:50%;background:{p['color']};border:1.5px solid #333;margin-right:6px;"
-        f"vertical-align:middle'></span><b>{p['name']}</b> "
-        f"({p['lat']:.4f}, {p['lon']:.4f})</div>"
+        f"vertical-align:middle'></span><b>{fmt_coord(p['lat'], p['lon'])}</b></div>"
         for p in points
     ).replace("'", "\\'")
     html = (f"<div style=\\'background:white;padding:8px 10px;border-radius:6px;"
@@ -326,10 +326,10 @@ def make_folium_map(grids, points, show_grid=True, max_pts=2000, center=None, zo
         lat, lon = p["lat"], ((p["lon"] + 180) % 360) - 180
         folium.CircleMarker(location=(lat, lon), radius=10, color="#222", weight=2, fill=True,
                             fill_color=p["color"], fill_opacity=0.95,
-                            tooltip=f"{p['name']}: {lat:.4f}, {p['lon']:.4f}").add_to(sel)
+                            tooltip=fmt_coord(lat, p['lon'])).add_to(sel)
         folium.Marker(location=(lat, lon), icon=folium.DivIcon(
-            icon_size=(60, 18), icon_anchor=(-10, 22),
-            html=f"<div style='font:600 12px sans-serif;color:#111;text-shadow:0 0 3px #fff,0 0 3px #fff'>{p['name']}</div>"
+            icon_size=(190, 18), icon_anchor=(-12, 22),
+            html=f"<div style='font:600 12px sans-serif;color:#111;white-space:nowrap;text-shadow:0 0 3px #fff,0 0 3px #fff'>{fmt_coord(p['lat'], p['lon'])}</div>"
         )).add_to(sel)
     sel.add_to(m)
     if points:
@@ -466,144 +466,445 @@ def nice_length(km):
     return p
 
 
-def add_scale_bar(ax, lat_c, xmin, xmax, ymin, ymax):
-    width_km = (xmax - xmin) / 1000 * np.cos(np.radians(lat_c))
-    L = nice_length(width_km * 0.25)
-    L_m = L * 1000 / np.cos(np.radians(lat_c))  # mercator metres for L ground-km
-    x0 = xmin + 0.04 * (xmax - xmin)
-    y0 = ymin + 0.955 * (ymax - ymin)
-    h = 0.012 * (ymax - ymin)
+def fetch_url(url, timeout=30):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "NetCDF-Wind-Wave-Rose-Explorer/1.0 (streamlit)"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+# ---- Colours / classes --------------------------------------------------------------
+REPORT_COLORS = ["#1565ff", "#00e5ff", "#2ee8a8", "#2fbf2f", "#ffff00", "#ff9900", "#ff1a1a", "#ff0090", "#9900cc"]
+COLOR_SCHEMES = ["Report (blue → magenta)", "viridis", "plasma", "Blues", "YlGnBu", "turbo"]
+
+
+def class_colors(scheme, n):
+    from matplotlib.colors import LinearSegmentedColormap, to_hex
+    if scheme.startswith("Report"):
+        if n <= len(REPORT_COLORS):
+            return REPORT_COLORS[:n]
+        cmap = LinearSegmentedColormap.from_list("rep", REPORT_COLORS)
+        return [to_hex(c) for c in cmap(np.linspace(0, 1, n))]
+    return [to_hex(c) for c in plt.get_cmap(scheme)(np.linspace(0.15, 1, n))]
+
+
+def calm_rose(direction, mag, edges, nsector, use_calm):
+    """Rose with an optional 'calm' centre. Percentages are of ALL valid samples (calm + classes = 100%)."""
+    df = pd.DataFrame({"d": np.asarray(direction, float), "m": np.asarray(mag, float)}).dropna()
+    df = df[df["m"] >= 0]
+    N = len(df)
+    if N == 0:
+        return None
+    edges = sorted(set(edges))
+    if use_calm:
+        calm = edges[0]
+        calm_pct = float((df["m"] < calm).mean() * 100)
+        d = df[df["m"] >= calm]
+        cls_edges = edges
+    else:
+        calm, calm_pct, d = None, 0.0, df
+        cls_edges = [0.0] + [e for e in edges if e > 0]
+    labels = [f"{a:g} - {b:g}" for a, b in zip(cls_edges[:-1], cls_edges[1:])] + [f"Above {cls_edges[-1]:g}"]
+    width = 360.0 / nsector
+    sec = (np.floor(((d["d"].values % 360) + width / 2) % 360 / width).astype(int)) % nsector
+    cls = np.clip(np.searchsorted(cls_edges, d["m"].values, side="right") - 1, 0, len(labels) - 1)
+    tab = np.zeros((nsector, len(labels)))
+    np.add.at(tab, (sec, cls), 1)
+    return {"calm": calm, "calm_pct": calm_pct, "table": tab / N * 100, "labels": labels, "n": N}
+
+
+# ---- Coordinate formatting ------------------------------------------------------------
+def fmt_dms(v, pos, neg, seconds=True):
+    h = pos if v >= 0 else neg
+    a = abs(float(v))
+    d = int(a)
+    mf = (a - d) * 60
+    m = int(mf)
+    s = int(round((mf - m) * 60))
+    if s == 60:
+        s, m = 0, m + 1
+    if m == 60:
+        m, d = 0, d + 1
+    return f"{d}°{m}'{s}\"{h}" if seconds else f"{d}°{m:02d}'{h}"
+
+
+def fmt_coord(lat, lon, style="Decimal"):
+    if style == "DMS":
+        return f"{fmt_dms(lat, 'N', 'S')}, {fmt_dms(lon, 'E', 'W')}"
+    return f"{abs(lat):.4f}°{'N' if lat >= 0 else 'S'}, {abs(lon):.4f}°{'E' if lon >= 0 else 'W'}"
+
+
+def fmt_tick(v, pos, neg, style, dec):
+    if style == "DMS":
+        return fmt_dms(v, pos, neg)
+    return f"{abs(v):.{dec}f}°{pos if v >= 0 else neg}"
+
+
+# ---- Boundary files (GeoJSON / zipped shapefile / geoBoundaries online) ----------------
+@st.cache_data(show_spinner="Downloading administrative boundaries…", ttl=7 * 24 * 3600)
+def fetch_geoboundaries(iso3, level):
+    import json
+    meta = json.loads(fetch_url(f"https://www.geoboundaries.org/api/current/gbOpen/{iso3.upper()}/{level}/"))
+    if isinstance(meta, list):
+        meta = meta[0]
+    url = meta.get("simplifiedGeometryGeoJSON") or meta.get("gjDownloadURL")
+    return json.loads(fetch_url(url, timeout=60))
+
+
+@st.cache_data(show_spinner="Reading boundary file…")
+def read_boundary_upload(data: bytes, name: str):
+    import json
+    import zipfile
+    if name.lower().endswith(".zip"):
+        import shapefile  # pyshp
+        z = zipfile.ZipFile(io.BytesIO(data))
+        shp = next(n for n in z.namelist() if n.lower().endswith(".shp"))
+        base = shp[:-4]
+        get = lambda ext: io.BytesIO(z.read(next(n for n in z.namelist() if n.lower() == (base + ext).lower())))
+        r = shapefile.Reader(shp=get(".shp"), dbf=get(".dbf"), shx=get(".shx"))
+        gj = r.__geo_interface__
+        return json.loads(json.dumps(gj))
+    return json.loads(data.decode("utf-8"))
+
+
+def boundary_features(gj):
+    """→ list of (properties, list_of_rings[(lon, lat) arrays], label ring)."""
+    feats = gj.get("features", [gj]) if isinstance(gj, dict) else []
+    out = []
+    for f in feats:
+        g = f.get("geometry") or {}
+        t, c = g.get("type"), g.get("coordinates")
+        rings, polys = [], []
+        if t == "Polygon":
+            polys = [c]
+        elif t == "MultiPolygon":
+            polys = c
+        elif t == "LineString":
+            rings = [np.asarray(c, float)[:, :2]]
+        elif t == "MultiLineString":
+            rings = [np.asarray(x, float)[:, :2] for x in c]
+        for poly in polys:
+            for ring in poly:
+                rings.append(np.asarray(ring, float)[:, :2])
+        if not rings:
+            continue
+        ext = [np.asarray(p[0], float)[:, :2] for p in polys] or rings
+        label_ring = max(ext, key=lambda r: abs(ring_area(r)))
+        out.append((f.get("properties") or {}, rings, label_ring))
+    return out
+
+
+def ring_area(r):
+    x, y = r[:, 0], r[:, 1]
+    return 0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)
+
+
+def ring_centroid(r):
+    x, y = r[:, 0], r[:, 1]
+    a = ring_area(r)
+    if abs(a) < 1e-12:
+        return float(y.mean()), float(x.mean())
+    cr = x * np.roll(y, -1) - np.roll(x, -1) * y
+    return float(np.sum((y + np.roll(y, -1)) * cr) / (6 * a)), float(np.sum((x + np.roll(x, -1)) * cr) / (6 * a))
+
+
+# ---- Map extent --------------------------------------------------------------------
+def auto_extent(points, pad_km):
+    lats = np.array([p["lat"] for p in points])
+    lons = np.array([((p["lon"] + 180) % 360) - 180 for p in points])
+    dlat = pad_km / 111.0
+    dlon = pad_km / (111.0 * max(np.cos(np.radians(lats.mean())), 0.05))
+    return float(lats.min() - dlat), float(lats.max() + dlat), float(lons.min() - dlon), float(lons.max() + dlon)
+
+
+# ---- Map furniture -----------------------------------------------------------------
+def draw_north_arrow(ax, fig, corner, size=0.085):
+    pos = {"upper left": (0.05, 0.86), "upper right": (0.95, 0.86),
+           "lower left": (0.05, 0.10), "lower right": (0.95, 0.10)}[corner]
+    bb = ax.get_position()
+    ratio = (bb.height * fig.get_figheight()) / (bb.width * fig.get_figwidth())
+    x, y = pos
+    h = size
+    w = h * 0.5 * ratio
+    from matplotlib.patches import FancyBboxPatch, Polygon
+    ax.add_patch(FancyBboxPatch((x - w * 0.95, y - h * 0.62), w * 1.9, h * 1.55, boxstyle="round,pad=0.004",
+                                transform=ax.transAxes, facecolor="white", edgecolor="#666", lw=0.6, alpha=0.9, zorder=45))
+    ax.add_patch(Polygon([(x, y + h / 2), (x - w / 2, y - h / 2), (x, y - h * 0.22)], closed=True,
+                         transform=ax.transAxes, facecolor="black", edgecolor="black", lw=0.8, zorder=46))
+    ax.add_patch(Polygon([(x, y + h / 2), (x + w / 2, y - h / 2), (x, y - h * 0.22)], closed=True,
+                         transform=ax.transAxes, facecolor="white", edgecolor="black", lw=0.8, zorder=46))
+    ax.text(x, y + h / 2 + 0.006, "N", transform=ax.transAxes, ha="center", va="bottom",
+            fontsize=12, fontweight="bold", zorder=47)
+
+
+def draw_scale_bar(ax, lat_c, xmin, xmax, y_frac=0.55, right=True, inside_box=False, ymin=None, ymax=None):
+    """Alternating-block scale bar. Works in the axes whose x-axis is in mercator metres."""
     from matplotlib.patches import Rectangle
-    ax.add_patch(Rectangle((x0 - 0.015 * (xmax - xmin), y0 - 3.2 * h), L_m + 0.07 * (xmax - xmin), 5.2 * h,
-                           facecolor="white", edgecolor="none", alpha=0.85, zorder=20))
+    width_km = (xmax - xmin) / 1000 * np.cos(np.radians(lat_c))
+    L = nice_length(width_km * 0.2)
+    L_m = L * 1000 / np.cos(np.radians(lat_c))
+    x1 = xmax - 0.07 * (xmax - xmin) if right else xmin + 0.05 * (xmax - xmin) + L_m
+    x0 = x1 - L_m
+    y_lo, y_hi = (0, 1) if ymin is None else (ymin, ymax)
+    span = y_hi - y_lo
+    y = y_lo + y_frac * span
+    h = 0.07 * span if ymin is None else 0.012 * span
+    if inside_box:
+        ax.add_patch(Rectangle((x0 - 0.02 * (xmax - xmin), y - 3.2 * h), L_m + 0.07 * (xmax - xmin), 5.0 * h,
+                               facecolor="white", edgecolor="none", alpha=0.85, zorder=40))
     for k in range(4):
-        ax.add_patch(Rectangle((x0 + k * L_m / 4, y0), L_m / 4, h, facecolor="black" if k % 2 == 0 else "white",
-                               edgecolor="black", linewidth=0.8, zorder=21))
-    fmt = (lambda v: f"{v:g}")
+        for row in range(2):
+            black = (k + row) % 2 == 0
+            ax.add_patch(Rectangle((x0 + k * L_m / 4, y + (row - 1) * h), L_m / 4, h,
+                                   facecolor="black" if black else "white", edgecolor="black", lw=0.6, zorder=41))
     for frac in (0, 0.5, 1):
-        ax.text(x0 + frac * L_m, y0 - 0.6 * h, fmt(L * frac) + (" km" if frac == 1 else ""),
-                ha="center", va="top", fontsize=9, zorder=22)
+        ax.text(x0 + frac * L_m, y + 1.3 * h, f"{L * frac:g}", ha="center", va="bottom", fontsize=9, zorder=42)
+    ax.text(x1, y - 1.5 * h, "KM", ha="right", va="top", fontsize=8.5, zorder=42)
 
 
-def add_north_arrow(ax):
-    ax.annotate("N", xy=(0.95, 0.965), xytext=(0.95, 0.865), xycoords="axes fraction",
-                ha="center", va="center", fontsize=15, fontweight="bold", zorder=25,
-                arrowprops=dict(facecolor="black", edgecolor="black", width=7, headwidth=18, headlength=16),
-                bbox=dict(boxstyle="circle,pad=0.25", facecolor="white", edgecolor="none", alpha=0.85))
+def halo(color="white", w=3):
+    import matplotlib.patheffects as pe
+    return [pe.withStroke(linewidth=w, foreground=color)]
 
 
-def make_map_figure(results, grids, kind, style, rose_size, pad_km, title, cmap_name, show_grid, opacity):
+def make_report_map(rose_items, opts, layers, boundary):
+    """
+    rose_items: list of dicts {lat, lon, color, label, label_pos, rose (calm_rose dict)}
+    opts:       dict of layout / style options
+    layers:     dict of DataFrames: poi, text, lines
+    boundary:   None or dict {features, color, width, legend, labels(DataFrame), label_color, label_size, halo}
+    """
+    from matplotlib.collections import LineCollection
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch
-    pts = [r["point"] for r in results]
-    lats = np.array([p["lat"] for p in pts])
-    lons = np.array([((p["lon"] + 180) % 360) - 180 for p in pts])
-    X, Y = merc(lats, lons)
-    lat_c = float(lats.mean())
-    pad = pad_km * 1000 / np.cos(np.radians(lat_c))
-    xmin, xmax, ymin, ymax = X.min() - pad, X.max() + pad, Y.min() - pad, Y.max() + pad
-    w, h = xmax - xmin, ymax - ymin
-    if w > h:
-        ymin, ymax = ymin - (w - h) / 2, ymax + (w - h) / 2
-    else:
-        xmin, xmax = xmin - (h - w) / 2, xmax + (h - w) / 2
 
-    fig = plt.figure(figsize=(10, 10.4))
-    ax = fig.add_axes([0.1, 0.1, 0.8, 0.8 * 10 / 10.4])
-    attribution = BASEMAPS[style][1]
-    bm = basemap_mosaic(style, xmin, xmax, ymin, ymax) if style in BASEMAPS else None
+    lat0, lat1, lon0, lon1 = opts["extent"]
+    xmin, ymin = merc(lat0, lon0)
+    xmax, ymax = merc(lat1, lon1)
+    xmin, xmax, ymin, ymax = float(xmin), float(xmax), float(ymin), float(ymax)
+    lat_c = (lat0 + lat1) / 2
+    ar = (ymax - ymin) / (xmax - xmin)
+
+    fig_w = opts.get("fig_width", 12.0)
+    map_w = fig_w - 1.6
+    map_h = map_w * ar
+    top_h = 0.75 + (0.45 if opts["title"] else 0)
+    strip_h = 0.75 if opts["bottom_legend"] else 0
+    bot_h = 0.45 + strip_h + (0.25 if strip_h else 0.3)
+    fig_h = top_h + map_h + bot_h
+    fig = plt.figure(figsize=(fig_w, fig_h))
+    ax = fig.add_axes([0.8 / fig_w, bot_h / fig_h, map_w / fig_w, map_h / fig_h])
+
+    # Basemap
+    attribution = BASEMAPS[opts["basemap"]][1]
+    bm = basemap_mosaic(opts["basemap"], xmin, xmax, ymin, ymax)
     if bm is not None:
         ax.imshow(bm[0], extent=bm[1], origin="upper", interpolation="bilinear", zorder=0)
     else:
         ax.set_facecolor("#dfe9f3")
-        attribution = "" if BASEMAPS.get(style, (None,))[0] is None else "Basemap unavailable (no internet access)"
+        attribution = "" if BASEMAPS[opts["basemap"]][0] is None else "Basemap unavailable (no internet access)"
     ax.set_xlim(xmin, xmax)
     ax.set_ylim(ymin, ymax)
-    ax.set_aspect("equal")
 
-    # Degree ticks at round lon/lat values
-    lat_lo, lon_lo = inv_merc(xmin, ymin)
-    lat_hi, lon_hi = inv_merc(xmax, ymax)
-    loc = matplotlib.ticker.MaxNLocator(5, steps=[1, 2, 2.5, 5, 10])
-    lon_t = [v for v in loc.tick_values(float(lon_lo), float(lon_hi)) if lon_lo <= v <= lon_hi]
-    lat_t = [v for v in loc.tick_values(float(lat_lo), float(lat_hi)) if lat_lo <= v <= lat_hi]
-    dec = max(0, int(-np.floor(np.log10(max(np.diff(lon_t).min() if len(lon_t) > 1 else 1, 1e-3)))))
+    # Graticule labels on all four sides
+    loc = matplotlib.ticker.MaxNLocator(opts.get("n_ticks", 4), steps=[1, 2, 2.5, 5, 10])
+    if opts.get("tick_interval"):
+        iv = opts["tick_interval"]
+        lon_t = np.arange(np.ceil(lon0 / iv) * iv, lon1 + 1e-9, iv)
+        lat_t = np.arange(np.ceil(lat0 / iv) * iv, lat1 + 1e-9, iv)
+    else:
+        lon_t = [v for v in loc.tick_values(lon0, lon1) if lon0 <= v <= lon1]
+        lat_t = [v for v in loc.tick_values(lat0, lat1) if lat0 <= v <= lat1]
+    step = np.diff(lon_t).min() if len(lon_t) > 1 else 1
+    dec = max(0, int(-np.floor(np.log10(max(step, 1e-3)))))
     ax.set_xticks(merc(0, np.array(lon_t))[0])
-    ax.set_xticklabels([f"{abs(v):.{dec}f}°{'E' if v >= 0 else 'W'}" for v in lon_t])
+    ax.set_xticklabels([fmt_tick(v, "E", "W", opts["tick_style"], dec) for v in lon_t])
     ax.set_yticks(merc(np.array(lat_t), 0)[1])
-    ax.set_yticklabels([f"{abs(v):.{dec}f}°{'N' if v >= 0 else 'S'}" for v in lat_t])
-    ax.tick_params(labelsize=9)
-    plt.setp(ax.get_yticklabels(), rotation=90, va="center")
-    ax.grid(color="white" if style == "Esri Satellite" else "#7a8794", alpha=0.35, linewidth=0.6, linestyle="--")
+    ax.set_yticklabels([fmt_tick(v, "N", "S", opts["tick_style"], dec) for v in lat_t])
+    ax.tick_params(top=True, right=True, labeltop=True, labelright=True, labelsize=8.5, length=4)
+    for lab in ax.get_yticklabels():
+        lab.set_rotation(90)
+        lab.set_va("center")
+    if opts["grid"]:
+        ax.grid(color="#6d7b88", alpha=0.35, linewidth=0.6, linestyle="--")
+    for s in ax.spines.values():
+        s.set_linewidth(1.2)
 
-    if show_grid:
-        for key, g in grids.items():
-            gx, gy = merc(g["points"]["latitude"].values, g["points"]["lon_map"].values)
-            inside = (gx >= xmin) & (gx <= xmax) & (gy >= ymin) & (gy <= ymax)
-            ax.scatter(gx[inside], gy[inside], s=6, color="#2878B5" if key == "wind" else "#14a39a",
-                       alpha=0.45, linewidths=0, zorder=2)
+    legend_handles = []
 
-    # Common radial scale so roses are comparable between points
-    tabs = [r.get(f"{kind}_table") for r in results]
-    rmax = max([t["Total %"].max() for t in tabs if t is not None] or [1])
+    # Administrative boundaries
+    if boundary and boundary.get("features"):
+        segs = []
+        pad = 0.2 * max(lat1 - lat0, lon1 - lon0)
+        for _, rings, _ in boundary["features"]:
+            for r in rings:
+                if (r[:, 0].max() < lon0 - pad or r[:, 0].min() > lon1 + pad or
+                        r[:, 1].max() < lat0 - pad or r[:, 1].min() > lat1 + pad):
+                    continue
+                x, y = merc(r[:, 1], r[:, 0])
+                segs.append(np.column_stack([x, y]))
+        if segs:
+            ax.add_collection(LineCollection(segs, colors=boundary["color"], linewidths=boundary["width"],
+                                             zorder=5, capstyle="round", joinstyle="round"))
+            if boundary.get("legend"):
+                legend_handles.append(Line2D([0], [0], color=boundary["color"], lw=max(boundary["width"], 2),
+                                             label=boundary["legend"]))
+        lab_df = boundary.get("labels")
+        if lab_df is not None and len(lab_df):
+            for row in lab_df.itertuples(index=False):
+                if not row.Show or pd.isna(row.Lat) or pd.isna(row.Lon):
+                    continue
+                x, y = merc(row.Lat, row.Lon)
+                if xmin <= x <= xmax and ymin <= y <= ymax:
+                    ax.text(float(x), float(y), str(row.Label), ha="center", va="center", zorder=18,
+                            color=boundary["label_color"], fontsize=boundary["label_size"], fontweight="bold",
+                            path_effects=halo(boundary["label_halo"], 3))
+
+    # Lines (e.g. reach boundaries)
+    lines = layers.get("lines")
+    if lines is not None and len(lines):
+        seen = set()
+        for row in lines.dropna(subset=["Lat1", "Lon1", "Lat2", "Lon2"]).itertuples(index=False):
+            x, y = merc(np.array([row.Lat1, row.Lat2]), np.array([row.Lon1, row.Lon2]))
+            color = row.Color if isinstance(row.Color, str) and row.Color else "#33e6c8"
+            width = float(row.Width) if pd.notna(row.Width) else 3
+            ax.plot(x, y, color=color, lw=width, solid_capstyle="round", zorder=12)
+            name = row.Legend if isinstance(row.Legend, str) else ""
+            if name and (name, color) not in seen:
+                seen.add((name, color))
+                legend_handles.append(Line2D([0], [0], color=color, lw=width, label=name))
+
+    # Points of interest
+    markers = {"● circle": "o", "▲ triangle": "^", "■ square": "s", "★ star": "*", "◆ diamond": "D", "✚ plus": "P"}
+    poi = layers.get("poi")
+    if poi is not None and len(poi):
+        seen = set()
+        for row in poi.dropna(subset=["Lat", "Lon"]).itertuples(index=False):
+            x, y = merc(row.Lat, row.Lon)
+            mk = markers.get(row.Marker, "o")
+            color = row.Color if isinstance(row.Color, str) and row.Color else "#d62728"
+            size = float(row.Size) if pd.notna(row.Size) else 9
+            ax.plot([x], [y], marker=mk, markersize=size, color=color, markeredgecolor="black",
+                    markeredgewidth=0.8, linestyle="", zorder=15)
+            if row.ShowLabel and isinstance(row.Name, str):
+                ax.annotate(row.Name, (float(x), float(y)), xytext=(size * 0.6 + 2, size * 0.3), textcoords="offset points",
+                            fontsize=opts["poi_font"], zorder=16, path_effects=halo())
+            if row.InLegend and isinstance(row.Name, str) and row.Name not in seen:
+                seen.add(row.Name)
+                legend_handles.append(Line2D([0], [0], marker=mk, linestyle="", markersize=min(size, 11),
+                                             color=color, markeredgecolor="black", label=row.Name))
+
+    # Free text labels
+    texts = layers.get("text")
+    if texts is not None and len(texts):
+        for row in texts.dropna(subset=["Lat", "Lon", "Text"]).itertuples(index=False):
+            x, y = merc(row.Lat, row.Lon)
+            ax.text(float(x), float(y), str(row.Text), ha="center", va="center", zorder=19,
+                    color=row.Color if isinstance(row.Color, str) and row.Color else "black",
+                    fontsize=float(row.Size) if pd.notna(row.Size) else 11,
+                    fontweight="bold" if row.Bold else "normal",
+                    fontstyle="italic" if row.Italic else "normal",
+                    rotation=float(row.Rotation) if pd.notna(row.Rotation) else 0,
+                    path_effects=halo() if row.Halo else None)
+
+    # Roses
     fig.canvas.draw()
     to_fig = ax.transData + fig.transFigure.inverted()
-    classes = []
-    for r, x, y in zip(results, X, Y):
-        p = r["point"]
-        fx, fy = to_fig.transform((x, y))
-        tab = r.get(f"{kind}_table")
-        if tab is not None:
-            cols = [c for c in tab.columns if c != "Total %"]
-            classes = cols
-            colors = plt.get_cmap(cmap_name)(np.linspace(0.15, 1.0, len(cols)))
-            n = len(tab)
+    tabs = [it["rose"] for it in rose_items if it["rose"] is not None]
+    rmax_common = max([t["table"].sum(axis=1).max() for t in tabs] or [1])
+    labels_cls = tabs[0]["labels"] if tabs else []
+    colors = class_colors(opts["scheme"], len(labels_cls)) if tabs else []
+    s = opts["rose_size"]
+    s_h = s * fig_w / fig_h
+    hole = opts["calm_hole"]
+    for it in rose_items:
+        x, y = merc(it["lat"], ((it["lon"] + 180) % 360) - 180)
+        fx, fy = to_fig.transform((float(x), float(y)))
+        rose = it["rose"]
+        if rose is not None:
+            tab = rose["table"]
+            rmax = rmax_common if opts["common_scale"] else tab.sum(axis=1).max()
+            r0 = rmax * hole / (1 - hole) if rose["calm"] is not None or hole > 0 else 0
+            n = tab.shape[0]
             theta = np.radians(np.arange(n) * 360.0 / n)
-            rax = fig.add_axes([fx - rose_size / 2, fy - rose_size / 2, rose_size, rose_size], projection="polar")
-            rax.patch.set_alpha(0)
+            rax = fig.add_axes([fx - s / 2, fy - s_h / 2, s, s_h], projection="polar")
             rax.set_theta_zero_location("N")
             rax.set_theta_direction(-1)
-            bottom = np.zeros(n)
-            for c, col in zip(cols, colors):
-                rax.bar(theta, tab[c].values, width=2 * np.pi / n * 0.9, bottom=bottom, color=col,
-                        edgecolor="white", linewidth=0.3, alpha=opacity)
-                bottom += tab[c].values
-            rax.set_ylim(0, rmax)
-            rax.set_xticks([])
-            rax.set_yticks([])
-            rax.spines["polar"].set_color(p["color"])
-            rax.spines["polar"].set_linewidth(1.6)
-            rax.plot(0, 0, "o", markersize=7, color=p["color"], markeredgecolor="black", zorder=10)
+            bottom = np.full(n, r0)
+            for k, col in enumerate(colors):
+                rax.bar(theta, tab[:, k], width=2 * np.pi / n * opts["bar_width"], bottom=bottom, color=col,
+                        edgecolor=opts["bar_edge"], linewidth=0.45, alpha=opts["opacity"], zorder=3)
+                bottom = bottom + tab[:, k]
+            rax.set_ylim(0, r0 + rmax)
+            rax.set_axis_off()
+            if r0 > 0:
+                tt = np.linspace(0, 2 * np.pi, 120)
+                rax.fill(tt, np.full_like(tt, r0), color="white", zorder=4)
+                rax.plot(tt, np.full_like(tt, r0), color="#333", lw=0.8, zorder=5)
+                if rose["calm"] is not None and opts["show_calm_text"]:
+                    rax.text(0, 0, f"Calm\n{rose['calm_pct']:.2f}%", ha="center", va="center", zorder=6,
+                             fontsize=opts["calm_font"], fontweight="bold", linespacing=1.1)
+            if opts["rose_outline"]:
+                tt = np.linspace(0, 2 * np.pi, 180)
+                rax.plot(tt, np.full_like(tt, r0 + rmax), color=it["color"], lw=1.6, zorder=2)
         else:
-            ax.scatter([x], [y], s=70, color=p["color"], edgecolors="black", zorder=10)
-        fig.text(fx + rose_size * 0.36, fy + rose_size * 0.40, p["name"], fontsize=11, fontweight="bold",
-                 ha="left", va="bottom", zorder=30,
-                 bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor=p["color"], alpha=0.9))
+            ax.plot([x], [y], "o", color=it["color"], markeredgecolor="black", markersize=9, zorder=20)
+        # Point label (coordinates by default)
+        pos = it.get("label_pos", "Right")
+        if it.get("label") and pos != "Hidden":
+            dx, dy = s / 2 * 0.82, s_h / 2 * 0.9
+            spec = {"Right": (fx + dx, fy, "left", "center"), "Left": (fx - dx, fy, "right", "center"),
+                    "Above": (fx, fy + dy, "center", "bottom"), "Below": (fx, fy - dy, "center", "top"),
+                    "Upper right": (fx + dx * 0.75, fy + dy * 0.75, "left", "bottom"),
+                    "Lower right": (fx + dx * 0.75, fy - dy * 0.75, "left", "top")}[pos]
+            fig.text(spec[0], spec[1], it["label"], ha=spec[2], va=spec[3], zorder=50,
+                     fontsize=opts["label_font"], fontweight="bold", color=opts["label_color"],
+                     path_effects=halo() if opts["label_halo"] else None,
+                     bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor=it["color"], alpha=0.9)
+                     if opts["label_box"] else None)
 
-    # Legend 1: ONLY the selected points
-    h_pts = [Line2D([0], [0], marker="o", linestyle="", markersize=9, markerfacecolor=p["color"],
-                    markeredgecolor="black", label=f"{p['name']}  ({p['lat']:.4f}°, {p['lon']:.4f}°)") for p in pts]
-    leg1 = ax.legend(handles=h_pts, title="Selected points", loc="lower left", fontsize=9, title_fontsize=10,
-                     framealpha=0.92, edgecolor="#888")
-    leg1.set_zorder(40)
-    ax.add_artist(leg1)
-    # Legend 2: rose classes
-    if classes:
-        colors = plt.get_cmap(cmap_name)(np.linspace(0.15, 1.0, len(classes)))
-        unit_title = "Wind speed (m/s)" if kind == "wind" else "Sig. wave height Hs (m)"
-        h_cls = [Patch(facecolor=c, edgecolor="white", label=lab.rsplit(" ", 1)[0]) for c, lab in zip(colors, classes)]
-        leg2 = ax.legend(handles=h_cls, title=unit_title, loc="lower right", fontsize=8.5, title_fontsize=9.5,
-                         framealpha=0.92, edgecolor="#888")
-        leg2.set_zorder(40)
-        leg2.get_texts()
-        fig.text(0.1, 0.045, f"Rose: % occurrence, outer ring = {rmax:.1f}% · direction = coming FROM",
-                 ha="left", fontsize=7.5, color="#333")
+    # Class legend inside the map (e.g. "Wind speed (m/s)")
+    if tabs and opts["class_legend"] != "Hidden":
+        h = [Patch(facecolor=c, edgecolor="#333", lw=0.5, label=l) for c, l in zip(colors, labels_cls)][::-1]
+        if tabs[0]["calm"] is not None:
+            h.append(Patch(facecolor="white", edgecolor="#333", lw=0.5, label=f"Below {tabs[0]['calm']:g}"))
+        leg = ax.legend(handles=h, title=opts["class_title"], loc=opts["class_legend"], fontsize=8.5,
+                        title_fontsize=9, framealpha=0.92, edgecolor="#777", handlelength=1.6, borderpad=0.6)
+        leg.set_zorder(60)
+        ax.add_artist(leg)
 
-    add_north_arrow(ax)
-    add_scale_bar(ax, lat_c, xmin, xmax, ymin, ymax)
-    ax.set_title(title, fontsize=15, fontweight="bold", pad=12)
-    if attribution:
-        fig.text(0.9, 0.045, attribution, ha="right", fontsize=7.5, color="#555")
+    if opts["north"] != "Hidden":
+        draw_north_arrow(ax, fig, opts["north"])
+
+    # Bottom legend bar (map key + scale bar + credits), like a report layout
+    if opts["bottom_legend"]:
+        if opts["points_in_legend"]:
+            for it in rose_items:
+                legend_handles.append(Line2D([0], [0], marker="o", linestyle="", markersize=8, color=it["color"],
+                                             markeredgecolor="black", label=it.get("label") or ""))
+        strip = fig.add_axes([0.8 / fig_w, 0.25 / fig_h, map_w / fig_w, strip_h / fig_h])
+        strip.set_xlim(xmin, xmax)
+        strip.set_ylim(0, 1)
+        strip.set_xticks([])
+        strip.set_yticks([])
+        for sp in strip.spines.values():
+            sp.set_linewidth(1.2)
+        strip.text(0.012, 0.5, "Legend", transform=strip.transAxes, fontsize=12, fontweight="bold", va="center")
+        if legend_handles:
+            strip.legend(handles=legend_handles, loc="center left", bbox_to_anchor=(0.085, 0.5),
+                         ncol=min(len(legend_handles), opts.get("legend_cols", 4)), frameon=False, fontsize=10,
+                         handlelength=2.2, columnspacing=1.6)
+        draw_scale_bar(strip, lat_c, xmin, xmax, y_frac=0.55)
+        if attribution:
+            strip.text(0.995, 0.04, attribution, transform=strip.transAxes, ha="right", va="bottom",
+                       fontsize=6.5, color="#444")
+    else:
+        draw_scale_bar(ax, lat_c, xmin, xmax, y_frac=0.07, right=True, inside_box=True, ymin=ymin, ymax=ymax)
+        if attribution:
+            fig.text(0.8 / fig_w + map_w / fig_w, 0.1 / fig_h, attribution, ha="right", va="bottom", fontsize=7, color="#444")
+
+    if opts["title"]:
+        fig.text(0.5, 1 - 0.3 / fig_h, opts["title"], ha="center", va="top", fontsize=15, fontweight="bold")
     return fig
 
 
@@ -833,7 +1134,7 @@ with page1:
                 cols = st.columns([0.25, 4, 0.9])
                 cols[0].markdown(f"<div style='width:16px;height:16px;border-radius:50%;background:{p['color']};"
                                  f"border:2px solid #333;margin-top:10px'></div>", unsafe_allow_html=True)
-                lines = [f"**{p['name']}** — clicked {p['click_lat']:.4f}, {p['click_lon']:.4f}"]
+                lines = [f"**{fmt_coord(p['lat'], p['lon'])}** · {p['name']} · clicked {p['click_lat']:.4f}, {p['click_lon']:.4f}"]
                 for key, icon in (("wind", "💨"), ("wave", "🌊")):
                     if key in p:
                         q = p[key]
@@ -971,7 +1272,7 @@ if not results:
 
 
 def site_title(kind, p):
-    return f"{kind} rose — {p['name']} ({p['lat']:.4f}°, {p['lon']:.4f}°)"
+    return f"{kind} rose — {fmt_coord(p['lat'], p['lon'])}"
 
 
 def point_meta():
@@ -994,7 +1295,8 @@ def point_meta():
 # ==================================================================================
 with page2:
     top = st.columns([1, 3])
-    pick = top[0].selectbox("Point", [r["name"] for r in results], key="ts_pick")
+    _lab = {x["name"]: fmt_coord(x["point"]["lat"], x["point"]["lon"]) for x in results}
+    pick = top[0].selectbox("Point", [r["name"] for r in results], key="ts_pick", format_func=lambda n: _lab[n])
     r = next(x for x in results if x["name"] == pick)
     ts = r["timeseries"]
     top[1].markdown(f"<div style='padding-top:32px'>{len(ts):,} time steps · "
@@ -1046,7 +1348,7 @@ with page2:
             for kind, scale in (("wind", wind_scale), ("wave", wave_scale)):
                 if x.get(f"{kind}_table") is not None:
                     x[f"{kind}_png"] = rose_png_cached(x[f"{kind}_table"], site_title(kind.title(), x["point"]), mpl_cmap(scale))
-        ts_png = ts_png_cached(ts, f"Time series — {r['name']} ({r['point']['lat']:.4f}°, {r['point']['lon']:.4f}°)",
+        ts_png = ts_png_cached(ts, f"Time series — {fmt_coord(r['point']['lat'], r['point']['lon'])}",
                                r["point"]["color"])
         xlsx = build_excel(results, point_meta())
     e1, e2, e3, e4, e5 = st.columns(5)
@@ -1069,34 +1371,252 @@ with page2:
         pc[2].image(ts_png, width="stretch")
 
 # ==================================================================================
-# PAGE 3 — Mapping: north arrow, legend (selected points only), scale bar, rose overlay
+# PAGE 3 — Mapping (report-style map, everything editable)
 # ==================================================================================
+LAYER_COLUMNS = {
+    "poi": {"Name": str, "Lat": float, "Lon": float, "Marker": str, "Color": str, "Size": float,
+            "ShowLabel": bool, "InLegend": bool},
+    "text": {"Text": str, "Lat": float, "Lon": float, "Color": str, "Size": float, "Bold": bool,
+             "Italic": bool, "Halo": bool, "Rotation": float},
+    "lines": {"Legend": str, "Lat1": float, "Lon1": float, "Lat2": float, "Lon2": float, "Color": str, "Width": float},
+}
+
+
+def empty_layer(kind):
+    return pd.DataFrame({c: pd.Series(dtype="object" if t is str else ("bool" if t is bool else "float"))
+                         for c, t in LAYER_COLUMNS[kind].items()})
+
+
+for _k in LAYER_COLUMNS:
+    ss.setdefault(f"layer_{_k}", empty_layer(_k))
+ss.setdefault("layers_ver", 0)
+ss.setdefault("layers_loaded", None)
+
 with page3:
-    ctrl, fig_col = st.columns([1, 2.6], gap="large")
+    ctrl, fig_col = st.columns([1, 2.4], gap="large")
     with ctrl:
-        st.markdown("#### Map settings")
-        kinds = [k for k in ("wind", "wave") if any(x.get(f"{k}_table") is not None for x in results)]
+        kinds = [k for k in ("wind", "wave") if any(f"{k}_table" in x and x[f"{k}_table"] is not None for x in results)]
         kind = st.radio("Rose overlay", kinds, format_func=lambda k: f"{k.title()} rose", horizontal=True)
-        style = st.selectbox("Basemap", list(BASEMAPS), index=0)
-        default_pad = 30.0
-        if len(results) > 1:
-            lats = [x["point"]["lat"] for x in results]
-            lons = [x["point"]["lon"] for x in results]
-            default_pad = float(np.clip(max(np.ptp(lats), np.ptp(lons)) * 111 * 0.35, 10, 500))
-        pad_km = st.slider("Margin around points (km)", 2.0, 500.0, round(default_pad), step=1.0)
-        rose_size = st.slider("Rose size", 0.08, 0.40, 0.22 if len(results) == 1 else 0.16, step=0.01)
-        opacity = st.slider("Rose opacity", 0.3, 1.0, 0.9, step=0.05)
-        show_grid_m = st.checkbox("Show grid cells (not in legend)", False)
-        title = st.text_input("Map title", f"{kind.title()} rose at selected location{'s' if len(results) > 1 else ''}")
-        dpi = st.select_slider("Export resolution (dpi)", [150, 200, 300, 400], value=300)
+
+        # ---------------- Extent & layout ----------------
+        with st.expander("🗺️ Extent, basemap & layout", expanded=True):
+            style = st.selectbox("Basemap", list(BASEMAPS), index=0)
+            ext_mode = st.radio("Map extent", ["Auto (around points)", "Manual"], horizontal=True)
+            default_pad = 30.0
+            if len(results) > 1:
+                default_pad = float(np.clip(max(np.ptp([x["point"]["lat"] for x in results]),
+                                                np.ptp([x["point"]["lon"] for x in results])) * 111 * 0.35, 10, 500))
+            pad_km = st.slider("Margin around points (km)", 2.0, 500.0, float(round(default_pad)), step=1.0)
+            auto = auto_extent([x["point"] for x in results], pad_km)
+            if ext_mode == "Manual":
+                a, b = st.columns(2)
+                lat0 = a.number_input("South (lat min)", -85.0, 85.0, round(auto[0], 3), format="%.3f")
+                lat1 = b.number_input("North (lat max)", -85.0, 85.0, round(auto[1], 3), format="%.3f")
+                lon0 = a.number_input("West (lon min)", -180.0, 180.0, round(auto[2], 3), format="%.3f")
+                lon1 = b.number_input("East (lon max)", -180.0, 180.0, round(auto[3], 3), format="%.3f")
+                extent = (min(lat0, lat1), max(lat0, lat1), min(lon0, lon1), max(lon0, lon1))
+            else:
+                extent = auto
+            title = st.text_input("Map title (leave empty for none)", "")
+            a, b = st.columns(2)
+            tick_style = a.radio("Grid labels", ["DMS", "Decimal"], horizontal=True)
+            tick_iv = b.number_input("Grid interval (°, 0 = auto)", 0.0, 10.0, 0.0, step=0.25)
+            grid = st.checkbox("Show graticule lines", True)
+
+        # ---------------- Roses ----------------
+        with st.expander("🌹 Rose style"):
+            default_edges = "2, 4, 6, 8, 10, 12, 14, 16" if kind == "wind" else "0.25, 0.5, 1, 1.5, 2, 2.5, 3"
+            edges_txt = st.text_input(f"Class edges ({'m/s' if kind == 'wind' else 'm'}) — first edge = calm limit",
+                                      default_edges, key=f"edges_{kind}")
+            edges = parse_bins(edges_txt) or [2, 4, 6, 8]
+            use_calm = st.checkbox("Show calm centre (values below first edge)", True, key=f"calm_{kind}")
+            scheme = st.selectbox("Colour scheme", COLOR_SCHEMES, index=0, key=f"scheme_{kind}")
+            map_sectors = st.select_slider("Sectors", [8, 12, 16, 24, 36], value=nsector, key="map_sectors")
+            a, b = st.columns(2)
+            rose_size = a.slider("Rose size", 0.06, 0.45, 0.22 if len(results) == 1 else 0.17, 0.01)
+            calm_hole = b.slider("Calm circle size", 0.0, 0.5, 0.28 if use_calm else 0.0, 0.02)
+            opacity = a.slider("Opacity", 0.3, 1.0, 0.95, 0.05)
+            bar_width = b.slider("Bar width", 0.5, 1.0, 0.95, 0.05)
+            bar_edge = st.selectbox("Bar outline", ["#1f3b73", "#333333", "white", "none"], index=0)
+            common_scale = st.checkbox("Same radial scale for all roses", True)
+            rose_outline = st.checkbox("Outer ring in point colour", False)
+            show_calm_text = st.checkbox("Write 'Calm xx%' in the centre", True)
+            calm_font = st.slider("Calm text size", 6, 14, 9)
+            class_title = st.text_input("Class legend title",
+                                        "Wind speed (m/s)" if kind == "wind" else "Significant wave height (m)",
+                                        key=f"ctitle_{kind}")
+            class_legend = st.selectbox("Class legend position",
+                                        ["lower left", "lower right", "upper left", "upper right", "Hidden"], index=0)
+
+        # ---------------- Point labels ----------------
+        with st.expander("📍 Selected point labels"):
+            label_fmt = st.radio("Default label", ["Coordinates (decimal)", "Coordinates (DMS)", "Point ID"],
+                                 horizontal=True)
+            base = pd.DataFrame([{
+                "Point": x["point"]["name"],
+                "Label": (x["point"]["name"] if label_fmt == "Point ID" else
+                          fmt_coord(x["point"]["lat"], x["point"]["lon"], "DMS" if "DMS" in label_fmt else "Decimal")),
+                "Position": "Right"} for x in results])
+            point_labels = st.data_editor(
+                base, hide_index=True, width="stretch", key=f"plabels_{label_fmt}_{len(results)}",
+                disabled=["Point"],
+                column_config={"Position": st.column_config.SelectboxColumn(
+                    options=["Right", "Left", "Above", "Below", "Upper right", "Lower right", "Hidden"])})
+            a, b = st.columns(2)
+            label_font = a.slider("Label size", 6, 18, 10)
+            label_color = b.text_input("Label colour", "#111111")
+            label_box = a.checkbox("White box", True)
+            label_halo = b.checkbox("White halo", False)
+
+        # ---------------- POIs, text, lines ----------------
+        v = ss.layers_ver
+        with st.expander("⭐ Points of interest"):
+            st.caption("Add rows with the ➕ at the bottom of the table. Colour = hex code, e.g. #d62728.")
+            poi = st.data_editor(ss.layer_poi, num_rows="dynamic", hide_index=True, width="stretch", key=f"poi_{v}",
+                                 column_config={
+                                     "Marker": st.column_config.SelectboxColumn(
+                                         options=["● circle", "▲ triangle", "■ square", "★ star", "◆ diamond", "✚ plus"],
+                                         default="● circle"),
+                                     "Color": st.column_config.TextColumn(default="#d62728"),
+                                     "Size": st.column_config.NumberColumn(default=9, min_value=2, max_value=30),
+                                     "Lat": st.column_config.NumberColumn(format="%.5f"),
+                                     "Lon": st.column_config.NumberColumn(format="%.5f"),
+                                     "ShowLabel": st.column_config.CheckboxColumn("Label", default=True),
+                                     "InLegend": st.column_config.CheckboxColumn("Legend", default=False)})
+            poi_font = st.slider("POI label size", 6, 16, 9)
+        with st.expander("🔤 Text labels (state names, reach names, …)"):
+            st.caption("E.g. 'Selangor' in yellow, size 12, bold + halo; 'Reach 7W' rotated −70°.")
+            texts = st.data_editor(ss.layer_text, num_rows="dynamic", hide_index=True, width="stretch", key=f"text_{v}",
+                                   column_config={
+                                       "Color": st.column_config.TextColumn(default="#000000"),
+                                       "Size": st.column_config.NumberColumn(default=11, min_value=5, max_value=40),
+                                       "Bold": st.column_config.CheckboxColumn(default=True),
+                                       "Italic": st.column_config.CheckboxColumn(default=False),
+                                       "Halo": st.column_config.CheckboxColumn(default=True),
+                                       "Rotation": st.column_config.NumberColumn(default=0, min_value=-180, max_value=180),
+                                       "Lat": st.column_config.NumberColumn(format="%.5f"),
+                                       "Lon": st.column_config.NumberColumn(format="%.5f")})
+        with st.expander("➖ Lines (reach boundaries, transects, …)"):
+            st.caption("One row per line from (Lat1, Lon1) to (Lat2, Lon2). Rows with the same Legend name share one legend entry.")
+            lines = st.data_editor(ss.layer_lines, num_rows="dynamic", hide_index=True, width="stretch", key=f"lines_{v}",
+                                   column_config={
+                                       "Legend": st.column_config.TextColumn(default="Reach Boundary"),
+                                       "Color": st.column_config.TextColumn(default="#33e6c8"),
+                                       "Width": st.column_config.NumberColumn(default=3, min_value=0.5, max_value=12),
+                                       **{c: st.column_config.NumberColumn(format="%.5f")
+                                          for c in ("Lat1", "Lon1", "Lat2", "Lon2")}})
+
+        # ---------------- Administrative boundaries ----------------
+        with st.expander("🏛️ Administrative boundaries"):
+            bsrc = st.radio("Source", ["None", "Online (geoBoundaries)", "Upload file"], horizontal=True,
+                            help="Online: free geoBoundaries.org data (ADM1 = state/province, ADM2 = district). "
+                                 "Upload: GeoJSON, or a zipped shapefile (.zip with .shp/.dbf/.shx) in WGS84 lat/lon.")
+            features = None
+            if bsrc == "Online (geoBoundaries)":
+                a, b = st.columns(2)
+                iso = a.text_input("Country ISO3 code", "MYS", help="MYS Malaysia, IDN Indonesia, SGP Singapore, THA…")
+                level = b.selectbox("Level", ["ADM1", "ADM2", "ADM0"], index=0)
+                try:
+                    features = boundary_features(fetch_geoboundaries(iso.strip(), level))
+                except Exception as e:
+                    st.error(f"Could not download boundaries ({e}). Check the ISO3 code or upload a file instead.")
+            elif bsrc == "Upload file":
+                bf = st.file_uploader("Boundary file", type=["geojson", "json", "zip"])
+                if bf:
+                    try:
+                        features = boundary_features(read_boundary_upload(bf.getvalue(), bf.name))
+                    except Exception as e:
+                        st.error(f"Could not read the boundary file: {e}")
+            boundary = None
+            if features:
+                a, b = st.columns(2)
+                b_color = a.text_input("Line colour", "#e0a82e")
+                b_width = b.slider("Line width", 0.3, 5.0, 1.6, 0.1)
+                b_legend = st.text_input("Legend name", "State Boundary")
+                fields = sorted({k for p, _, _ in features for k in p})
+                default_field = next((f for f in ("shapeName", "NAME_1", "name", "NAME", "ADM1_EN", "state")
+                                      if f in fields), fields[0] if fields else None)
+                show_blabels = st.checkbox("Label each area", True)
+                lab_df = None
+                if show_blabels and fields:
+                    field = st.selectbox("Label field", fields, index=fields.index(default_field) if default_field else 0)
+                    a, b, c = st.columns(3)
+                    bl_color = a.text_input("Label colour", "#c9a400")
+                    bl_size = b.slider("Size", 6, 20, 12)
+                    bl_halo = c.text_input("Halo", "white")
+                    rows = []
+                    lat0_, lat1_, lon0_, lon1_ = extent
+                    for props, _, ring in features:
+                        clat, clon = ring_centroid(ring)
+                        if lat0_ <= clat <= lat1_ and lon0_ <= clon <= lon1_:
+                            rows.append({"Label": str(props.get(field, "")), "Show": True,
+                                         "Lat": round(clat, 4), "Lon": round(clon, 4)})
+                    st.caption("Edit the text, untick to hide, or change Lat/Lon to move a label.")
+                    lab_df = st.data_editor(pd.DataFrame(rows, columns=["Label", "Show", "Lat", "Lon"]),
+                                            hide_index=True, width="stretch",
+                                            key=f"blabels_{bsrc}_{field}_{len(rows)}")
+                else:
+                    bl_color, bl_size, bl_halo = "#c9a400", 12, "white"
+                boundary = {"features": features, "color": b_color, "width": b_width, "legend": b_legend,
+                            "labels": lab_df, "label_color": bl_color, "label_size": bl_size, "label_halo": bl_halo}
+
+        # ---------------- Legend / north arrow / scale ----------------
+        with st.expander("🧭 Legend, north arrow & scale bar"):
+            bottom_legend = st.checkbox("Bottom legend bar with scale bar (report style)", True)
+            points_in_legend = st.checkbox("List selected points in the bottom legend", False)
+            legend_cols = st.slider("Legend columns", 1, 6, 4)
+            north = st.selectbox("North arrow", ["lower left", "lower right", "upper left", "upper right", "Hidden"],
+                                 index=3)
+            fig_width = st.slider("Figure width (inches)", 8.0, 16.0, 12.0, 0.5)
+            dpi = st.select_slider("Export resolution (dpi)", [150, 200, 300, 400], value=300)
+
+        # ---------------- Save / load layers ----------------
+        with st.expander("💾 Save / load map layers"):
+            import json
+            layer_json = json.dumps({k: df.to_dict(orient="records") for k, df in
+                                     (("poi", poi), ("text", texts), ("lines", lines))}, default=str, indent=1)
+            st.download_button("Download layers (.json)", layer_json, "map_layers.json", "application/json",
+                               width="stretch")
+            up = st.file_uploader("Load layers (.json)", type=["json"], key="layers_up")
+            if up is not None and ss.layers_loaded != (up.name, up.size):
+                data = json.loads(up.getvalue())
+                for k in LAYER_COLUMNS:
+                    df = pd.DataFrame(data.get(k, []))
+                    ss[f"layer_{k}"] = pd.concat([empty_layer(k), df], ignore_index=True)[list(LAYER_COLUMNS[k])]
+                ss.layers_loaded = (up.name, up.size)
+                ss.layers_ver += 1
+                st.rerun()
+            st.caption("Saves points of interest, text labels and lines so you can reuse them for the next map.")
+
+    # ---------------- Build & show the figure ----------------
+    lbl = point_labels.set_index("Point")
+    rose_items = []
+    for x in results:
+        ts = x["timeseries"]
+        dcol, mcol = ("wind_dir_from (deg)", "wind_speed (m/s)") if kind == "wind" else ("wave_dir_from (deg)", "wave_Hs (m)")
+        rose = calm_rose(ts[dcol], ts[mcol], edges, map_sectors, use_calm) if mcol in ts else None
+        rose_items.append({"lat": x["point"]["lat"], "lon": x["point"]["lon"], "color": x["point"]["color"],
+                           "label": lbl.loc[x["point"]["name"], "Label"],
+                           "label_pos": lbl.loc[x["point"]["name"], "Position"], "rose": rose})
+    opts = dict(extent=extent, basemap=style, title=title, tick_style=tick_style,
+                tick_interval=tick_iv or None, grid=grid, scheme=scheme, rose_size=rose_size, calm_hole=calm_hole,
+                opacity=opacity, bar_width=bar_width, bar_edge=bar_edge, common_scale=common_scale,
+                rose_outline=rose_outline, show_calm_text=show_calm_text, calm_font=calm_font,
+                class_title=class_title, class_legend=class_legend, label_font=label_font, label_color=label_color,
+                label_box=label_box, label_halo=label_halo, poi_font=poi_font, bottom_legend=bottom_legend,
+                points_in_legend=points_in_legend, legend_cols=legend_cols, north=north, fig_width=fig_width)
+    layers = {"poi": poi, "text": texts, "lines": lines}
 
     with fig_col:
         with st.spinner("Drawing map…"):
-            figm = make_map_figure(results, grids, kind, style, rose_size, pad_km, title,
-                                   mpl_cmap(wind_scale if kind == "wind" else wave_scale), show_grid_m, opacity)
-            pdf = io.BytesIO()
-            figm.savefig(pdf, format="pdf", bbox_inches="tight", facecolor="white")
-            map_png = fig_to_png(figm, dpi=dpi)
+            try:
+                figm = make_report_map(rose_items, opts, layers, boundary)
+                pdf = io.BytesIO()
+                figm.savefig(pdf, format="pdf", bbox_inches="tight", facecolor="white")
+                map_png = fig_to_png(figm, dpi=dpi)
+            except Exception as e:
+                st.error(f"Could not draw the map: {e}")
+                st.stop()
         st.image(map_png, width="stretch")
         d1, d2, d3 = st.columns(3)
         d1.download_button("🖼️ Map PNG", map_png, f"{kind}_rose_map.png", "image/png", type="primary", width="stretch")
@@ -1106,3 +1626,5 @@ with page3:
                                              float(np.mean([((p['lon'] + 180) % 360) - 180 for p in ss.points]))], zoom=7)
         d3.download_button("🌐 Interactive HTML map", export_map.get_root().render().encode(),
                            "selected_points_map.html", "text/html", width="stretch")
+        st.caption("Tip: every change in the left panel redraws the map. Coordinates of any spot can be read "
+                   "by clicking the map on the first page.")
