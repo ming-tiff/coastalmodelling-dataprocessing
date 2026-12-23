@@ -7,8 +7,11 @@
 #  4. Click the map (or type coordinates) to select one or more points → nearest grid cell.
 #  5. Convert U/V into wind speed and direction (meteorological "coming FROM").
 #  6. Interactive wind rose & wave rose + frequency tables.
-#  7. Location map whose legend lists ONLY the selected points.
-#  8. Download Excel (time series + rose tables + rose images), PNGs and an HTML map.
+#  Pages:
+#   1. Data & point selection — square map (left) + file info / selected points (right)
+#   2. Time series & roses    — time series (left) + wind/wave roses (right) + PNG/Excel export
+#   3. Mapping                — basemap, north arrow, scale bar, legend (selected points only),
+#                               rose plots overlaid on the selected points; PNG/PDF export
 #
 # Run:  streamlit run app.py
 
@@ -335,38 +338,6 @@ def make_folium_map(grids, points, show_grid=True, max_pts=2000, center=None, zo
     return m
 
 
-def plotly_location_map(points, grids, show_grid):
-    fig = go.Figure()
-    if show_grid:
-        for key, g in grids.items():
-            pts = g["points"]
-            if len(pts) > 5000:
-                pts = pts.sample(5000, random_state=1)
-            fig.add_trace(go.Scattermap(
-                lat=pts["latitude"], lon=pts["lon_map"], mode="markers",
-                marker=dict(size=4, color="#2878B5" if key == "wind" else "#14a39a", opacity=0.35),
-                hoverinfo="skip", showlegend=False))  # grid NOT in legend
-    for p in points:
-        fig.add_trace(go.Scattermap(
-            lat=[p["lat"]], lon=[((p["lon"] + 180) % 360) - 180], mode="markers+text",
-            marker=dict(size=16, color=p["color"]), text=[p["name"]], textposition="top right",
-            textfont=dict(size=13, color="#111"),
-            name=f"{p['name']} ({p['lat']:.4f}, {p['lon']:.4f})",
-            hovertemplate=f"<b>{p['name']}</b><br>Lat %{{lat:.4f}}<br>Lon %{{lon:.4f}}<extra></extra>"))
-    lats = [p["lat"] for p in points]
-    lons = [((p["lon"] + 180) % 360) - 180 for p in points]
-    center = dict(lat=float(np.mean(lats)), lon=float(np.mean(lons)))
-    span = max(np.ptp(lats) if len(lats) > 1 else 0, np.ptp(lons) if len(lons) > 1 else 0)
-    zoom = 7 if span == 0 else float(np.clip(8 - np.log2(span + 1e-6), 2, 11))
-    fig.update_layout(
-        map=dict(style="open-street-map", center=center, zoom=zoom),
-        height=620, margin=dict(l=0, r=0, t=40, b=0),
-        title="Location of selected points",
-        legend=dict(title="Selected points", bgcolor="rgba(255,255,255,0.9)", x=0.01, y=0.01,
-                    xanchor="left", yanchor="bottom", bordercolor="#999", borderwidth=1),
-    )
-    return fig
-
 
 # ----------------------------------------------------------------------------------
 # Excel export
@@ -413,17 +384,266 @@ def build_excel(results, meta_rows):
     return buf.getvalue()
 
 
+
+# ----------------------------------------------------------------------------------
+# Static (export-quality) mapping: basemap, north arrow, scale bar, legend, rose overlay
+# ----------------------------------------------------------------------------------
+R_EARTH = 6378137.0
+BASEMAPS = {
+    "CARTO Light": ("https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
+                    "© OpenStreetMap contributors © CARTO"),
+    "OpenStreetMap": ("https://tile.openstreetmap.org/{z}/{x}/{y}.png", "© OpenStreetMap contributors"),
+    "Esri Satellite": ("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+                       "Imagery © Esri, Maxar, Earthstar Geographics"),
+    "Esri Ocean": ("https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}",
+                   "© Esri, GEBCO, NOAA, Garmin"),
+    "None (plain)": (None, ""),
+}
+
+
+def merc(lat, lon):
+    lat = np.clip(np.asarray(lat, float), -85.05, 85.05)
+    return R_EARTH * np.radians(lon), R_EARTH * np.log(np.tan(np.pi / 4 + np.radians(lat) / 2))
+
+
+def inv_merc(x, y):
+    return np.degrees(2 * np.arctan(np.exp(np.asarray(y) / R_EARTH)) - np.pi / 2), np.degrees(np.asarray(x) / R_EARTH)
+
+
+@st.cache_data(show_spinner=False, ttl=7 * 24 * 3600)
+def fetch_tile(url):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "NetCDF-Wind-Wave-Rose-Explorer/1.0 (streamlit)"})
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        return resp.read()
+
+
+def basemap_mosaic(style, xmin, xmax, ymin, ymax, target_px=1600):
+    """Download and stitch XYZ tiles covering the mercator box. Returns (image, extent, zoom) or None."""
+    from PIL import Image
+    url_tpl = BASEMAPS[style][0]
+    if url_tpl is None:
+        return None
+    world = 2 * np.pi * R_EARTH
+    z = int(np.clip(np.floor(np.log2(world / (xmax - xmin) * target_px / 256)), 1, 17))
+    while True:
+        n = 2 ** z
+        tx0, tx1 = int(np.floor((xmin + world / 2) / world * n)), int(np.floor((xmax + world / 2) / world * n))
+        ty0, ty1 = int(np.floor((world / 2 - ymax) / world * n)), int(np.floor((world / 2 - ymin) / world * n))
+        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= 64 or z <= 1:
+            break
+        z -= 1
+    ty0, ty1 = max(ty0, 0), min(ty1, n - 1)
+    img = Image.new("RGB", ((tx1 - tx0 + 1) * 256, (ty1 - ty0 + 1) * 256), (235, 238, 242))
+    ok = 0
+    for tx in range(tx0, tx1 + 1):
+        for ty in range(ty0, ty1 + 1):
+            try:
+                data = fetch_tile(url_tpl.format(z=z, x=tx % n, y=ty))
+                img.paste(Image.open(io.BytesIO(data)).convert("RGB"), ((tx - tx0) * 256, (ty - ty0) * 256))
+                ok += 1
+            except Exception:
+                if ok == 0:  # first tile failed → no internet / server blocked: give up fast
+                    return None
+    if ok == 0:
+        return None
+    step = world / n
+    extent = (-world / 2 + tx0 * step, -world / 2 + (tx1 + 1) * step,
+              world / 2 - (ty1 + 1) * step, world / 2 - ty0 * step)
+    return np.asarray(img), extent, z
+
+
+def nice_length(km):
+    if km <= 0:
+        return 1
+    p = 10 ** np.floor(np.log10(km))
+    for m in (5, 2, 1):
+        if m * p <= km:
+            return m * p
+    return p
+
+
+def add_scale_bar(ax, lat_c, xmin, xmax, ymin, ymax):
+    width_km = (xmax - xmin) / 1000 * np.cos(np.radians(lat_c))
+    L = nice_length(width_km * 0.25)
+    L_m = L * 1000 / np.cos(np.radians(lat_c))  # mercator metres for L ground-km
+    x0 = xmin + 0.04 * (xmax - xmin)
+    y0 = ymin + 0.955 * (ymax - ymin)
+    h = 0.012 * (ymax - ymin)
+    from matplotlib.patches import Rectangle
+    ax.add_patch(Rectangle((x0 - 0.015 * (xmax - xmin), y0 - 3.2 * h), L_m + 0.07 * (xmax - xmin), 5.2 * h,
+                           facecolor="white", edgecolor="none", alpha=0.85, zorder=20))
+    for k in range(4):
+        ax.add_patch(Rectangle((x0 + k * L_m / 4, y0), L_m / 4, h, facecolor="black" if k % 2 == 0 else "white",
+                               edgecolor="black", linewidth=0.8, zorder=21))
+    fmt = (lambda v: f"{v:g}")
+    for frac in (0, 0.5, 1):
+        ax.text(x0 + frac * L_m, y0 - 0.6 * h, fmt(L * frac) + (" km" if frac == 1 else ""),
+                ha="center", va="top", fontsize=9, zorder=22)
+
+
+def add_north_arrow(ax):
+    ax.annotate("N", xy=(0.95, 0.965), xytext=(0.95, 0.865), xycoords="axes fraction",
+                ha="center", va="center", fontsize=15, fontweight="bold", zorder=25,
+                arrowprops=dict(facecolor="black", edgecolor="black", width=7, headwidth=18, headlength=16),
+                bbox=dict(boxstyle="circle,pad=0.25", facecolor="white", edgecolor="none", alpha=0.85))
+
+
+def make_map_figure(results, grids, kind, style, rose_size, pad_km, title, cmap_name, show_grid, opacity):
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    pts = [r["point"] for r in results]
+    lats = np.array([p["lat"] for p in pts])
+    lons = np.array([((p["lon"] + 180) % 360) - 180 for p in pts])
+    X, Y = merc(lats, lons)
+    lat_c = float(lats.mean())
+    pad = pad_km * 1000 / np.cos(np.radians(lat_c))
+    xmin, xmax, ymin, ymax = X.min() - pad, X.max() + pad, Y.min() - pad, Y.max() + pad
+    w, h = xmax - xmin, ymax - ymin
+    if w > h:
+        ymin, ymax = ymin - (w - h) / 2, ymax + (w - h) / 2
+    else:
+        xmin, xmax = xmin - (h - w) / 2, xmax + (h - w) / 2
+
+    fig = plt.figure(figsize=(10, 10.4))
+    ax = fig.add_axes([0.1, 0.1, 0.8, 0.8 * 10 / 10.4])
+    attribution = BASEMAPS[style][1]
+    bm = basemap_mosaic(style, xmin, xmax, ymin, ymax) if style in BASEMAPS else None
+    if bm is not None:
+        ax.imshow(bm[0], extent=bm[1], origin="upper", interpolation="bilinear", zorder=0)
+    else:
+        ax.set_facecolor("#dfe9f3")
+        attribution = "" if BASEMAPS.get(style, (None,))[0] is None else "Basemap unavailable (no internet access)"
+    ax.set_xlim(xmin, xmax)
+    ax.set_ylim(ymin, ymax)
+    ax.set_aspect("equal")
+
+    # Degree ticks at round lon/lat values
+    lat_lo, lon_lo = inv_merc(xmin, ymin)
+    lat_hi, lon_hi = inv_merc(xmax, ymax)
+    loc = matplotlib.ticker.MaxNLocator(5, steps=[1, 2, 2.5, 5, 10])
+    lon_t = [v for v in loc.tick_values(float(lon_lo), float(lon_hi)) if lon_lo <= v <= lon_hi]
+    lat_t = [v for v in loc.tick_values(float(lat_lo), float(lat_hi)) if lat_lo <= v <= lat_hi]
+    dec = max(0, int(-np.floor(np.log10(max(np.diff(lon_t).min() if len(lon_t) > 1 else 1, 1e-3)))))
+    ax.set_xticks(merc(0, np.array(lon_t))[0])
+    ax.set_xticklabels([f"{abs(v):.{dec}f}°{'E' if v >= 0 else 'W'}" for v in lon_t])
+    ax.set_yticks(merc(np.array(lat_t), 0)[1])
+    ax.set_yticklabels([f"{abs(v):.{dec}f}°{'N' if v >= 0 else 'S'}" for v in lat_t])
+    ax.tick_params(labelsize=9)
+    plt.setp(ax.get_yticklabels(), rotation=90, va="center")
+    ax.grid(color="white" if style == "Esri Satellite" else "#7a8794", alpha=0.35, linewidth=0.6, linestyle="--")
+
+    if show_grid:
+        for key, g in grids.items():
+            gx, gy = merc(g["points"]["latitude"].values, g["points"]["lon_map"].values)
+            inside = (gx >= xmin) & (gx <= xmax) & (gy >= ymin) & (gy <= ymax)
+            ax.scatter(gx[inside], gy[inside], s=6, color="#2878B5" if key == "wind" else "#14a39a",
+                       alpha=0.45, linewidths=0, zorder=2)
+
+    # Common radial scale so roses are comparable between points
+    tabs = [r.get(f"{kind}_table") for r in results]
+    rmax = max([t["Total %"].max() for t in tabs if t is not None] or [1])
+    fig.canvas.draw()
+    to_fig = ax.transData + fig.transFigure.inverted()
+    classes = []
+    for r, x, y in zip(results, X, Y):
+        p = r["point"]
+        fx, fy = to_fig.transform((x, y))
+        tab = r.get(f"{kind}_table")
+        if tab is not None:
+            cols = [c for c in tab.columns if c != "Total %"]
+            classes = cols
+            colors = plt.get_cmap(cmap_name)(np.linspace(0.15, 1.0, len(cols)))
+            n = len(tab)
+            theta = np.radians(np.arange(n) * 360.0 / n)
+            rax = fig.add_axes([fx - rose_size / 2, fy - rose_size / 2, rose_size, rose_size], projection="polar")
+            rax.patch.set_alpha(0)
+            rax.set_theta_zero_location("N")
+            rax.set_theta_direction(-1)
+            bottom = np.zeros(n)
+            for c, col in zip(cols, colors):
+                rax.bar(theta, tab[c].values, width=2 * np.pi / n * 0.9, bottom=bottom, color=col,
+                        edgecolor="white", linewidth=0.3, alpha=opacity)
+                bottom += tab[c].values
+            rax.set_ylim(0, rmax)
+            rax.set_xticks([])
+            rax.set_yticks([])
+            rax.spines["polar"].set_color(p["color"])
+            rax.spines["polar"].set_linewidth(1.6)
+            rax.plot(0, 0, "o", markersize=7, color=p["color"], markeredgecolor="black", zorder=10)
+        else:
+            ax.scatter([x], [y], s=70, color=p["color"], edgecolors="black", zorder=10)
+        fig.text(fx + rose_size * 0.36, fy + rose_size * 0.40, p["name"], fontsize=11, fontweight="bold",
+                 ha="left", va="bottom", zorder=30,
+                 bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor=p["color"], alpha=0.9))
+
+    # Legend 1: ONLY the selected points
+    h_pts = [Line2D([0], [0], marker="o", linestyle="", markersize=9, markerfacecolor=p["color"],
+                    markeredgecolor="black", label=f"{p['name']}  ({p['lat']:.4f}°, {p['lon']:.4f}°)") for p in pts]
+    leg1 = ax.legend(handles=h_pts, title="Selected points", loc="lower left", fontsize=9, title_fontsize=10,
+                     framealpha=0.92, edgecolor="#888")
+    leg1.set_zorder(40)
+    ax.add_artist(leg1)
+    # Legend 2: rose classes
+    if classes:
+        colors = plt.get_cmap(cmap_name)(np.linspace(0.15, 1.0, len(classes)))
+        unit_title = "Wind speed (m/s)" if kind == "wind" else "Sig. wave height Hs (m)"
+        h_cls = [Patch(facecolor=c, edgecolor="white", label=lab.rsplit(" ", 1)[0]) for c, lab in zip(colors, classes)]
+        leg2 = ax.legend(handles=h_cls, title=unit_title, loc="lower right", fontsize=8.5, title_fontsize=9.5,
+                         framealpha=0.92, edgecolor="#888")
+        leg2.set_zorder(40)
+        leg2.get_texts()
+        fig.text(0.1, 0.045, f"Rose: % occurrence, outer ring = {rmax:.1f}% · direction = coming FROM",
+                 ha="left", fontsize=7.5, color="#333")
+
+    add_north_arrow(ax)
+    add_scale_bar(ax, lat_c, xmin, xmax, ymin, ymax)
+    ax.set_title(title, fontsize=15, fontweight="bold", pad=12)
+    if attribution:
+        fig.text(0.9, 0.045, attribution, ha="right", fontsize=7.5, color="#555")
+    return fig
+
+
+def fig_to_png(fig, dpi=200):
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def timeseries_png(ts, title, color):
+    panels = [(c, lab, kind) for c, lab, kind in (
+        ("wind_speed (m/s)", "Wind speed (m/s)", "line"),
+        ("wind_dir_from (deg)", "Wind dir. from (°)", "dot"),
+        ("wave_Hs (m)", "Hs (m)", "line"),
+        ("wave_dir_from (deg)", "Wave dir. from (°)", "dot")) if c in ts]
+    fig, axes = plt.subplots(len(panels), 1, figsize=(12, 2.3 * len(panels) + 0.6), sharex=True, squeeze=False)
+    for ax, (c, lab, kind) in zip(axes[:, 0], panels):
+        if kind == "line":
+            ax.plot(ts.index, ts[c], color=color, linewidth=0.9)
+        else:
+            ax.scatter(ts.index, ts[c], s=2, color="#555")
+            ax.set_ylim(0, 360)
+            ax.set_yticks([0, 90, 180, 270, 360])
+        ax.set_ylabel(lab)
+        ax.grid(alpha=0.3)
+    axes[0, 0].set_title(title, fontsize=13, fontweight="bold")
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    return fig_to_png(fig, dpi=200)
+
+
+
 # ----------------------------------------------------------------------------------
 # Session state
 # ----------------------------------------------------------------------------------
 ss = st.session_state
 ss.setdefault("points", [])
 ss.setdefault("last_click", None)
-ss.setdefault("point_counter", 0)
 
 
 def add_point(lat, lon, grids, mode):
-    if mode == "Single point (replace)":
+    if mode == "Single":
         ss.points = []
     if len(ss.points) >= len(POINT_COLORS):
         st.warning("Maximum of 10 points reached.")
@@ -437,8 +657,7 @@ def add_point(lat, lon, grids, mode):
     p = {"name": f"P{n}", "click_lat": lat, "click_lon": lon, "color": color}
     for key, g in grids.items():
         p[key] = nearest(g["points"], lat, lon)
-    # the map marker sits on the wind grid cell if available, else the wave cell
-    ref = p.get("wind") or p.get("wave")
+    ref = p.get("wind") or p.get("wave")  # marker sits on the wind cell if available
     p["lat"], p["lon"] = ref["lat"], ref["lon"]
     ss.points.append(p)
 
@@ -447,8 +666,7 @@ def add_point(lat, lon, grids, mode):
 # UI — sidebar: data input
 # ----------------------------------------------------------------------------------
 st.title("🌊 NetCDF Wind & Wave Rose Explorer")
-st.caption("Load NetCDF → see grid points on the map → pick point(s) → U/V to speed & direction → "
-           "wind/wave roses → Excel & map export.")
+st.caption("Load NetCDF → pick point(s) on the map → U/V to speed & direction → time series & roses → map with rose overlay.")
 
 with st.sidebar:
     st.header("1 · Insert NetCDF data")
@@ -524,8 +742,7 @@ with st.sidebar:
             gs, gd = guess_var(ds, WIND_SPD_CANDIDATES), guess_var(ds, WIND_DIR_CANDIDATES)
             cfg["wind_spd"] = st.selectbox("Wind speed", vars_, index=vars_.index(gs) if gs else 0)
             cfg["wind_dir"] = st.selectbox("Wind direction", vars_, index=vars_.index(gd) if gd else 0)
-            cfg["wind_dir_conv"] = st.radio("Source direction convention", ["from", "to"], horizontal=True,
-                                            key="wdc")
+            cfg["wind_dir_conv"] = st.radio("Source direction convention", ["from", "to"], horizontal=True, key="wdc")
         cfg["wind_mode"] = wind_mode
     if "wave" in datasets:
         ds = datasets["wave"]
@@ -553,6 +770,10 @@ def parse_bins(txt):
         return None
 
 
+def mpl_cmap(name):
+    return {"viridis": "viridis", "plasma": "plasma", "blues": "Blues", "ylgnbu": "YlGnBu", "turbo": "turbo"}[name.lower()]
+
+
 wind_bins, wave_bins = parse_bins(wind_bins_txt), parse_bins(wave_bins_txt)
 if wind_bins is None or wave_bins is None:
     st.sidebar.error("Bins must be comma-separated numbers.")
@@ -570,98 +791,100 @@ for key, ds in datasets.items():
         st.stop()
     pts, sdims = build_grid(paths[key], lat_name, lon_name)
     grids[key] = {"points": pts, "spatial_dims": sdims, "lat": lat_name, "lon": lon_name}
-if same_file and "wave" in grids:  # one grid is enough when both come from the same file
+if same_file and "wave" in grids:
     grids = {"wind": grids["wind"]}
 
-# ----------------------------------------------------------------------------------
-# Tabs
-# ----------------------------------------------------------------------------------
-tab_info, tab_map, tab_series, tab_rose, tab_loc, tab_export = st.tabs(
-    ["📄 File info", "🗺️ Select point", "📈 Time series", "🌹 Roses", "📍 Location map", "⬇️ Export"])
+page1, page2, page3 = st.tabs(["🗺️ Data & point selection", "📈 Time series & roses", "🧭 Mapping"])
 
-# ---- File info ----------------------------------------------------------------------
-with tab_info:
-    for key, ds in datasets.items():
-        if same_file and key == "wave":
-            break
-        with st.expander(f"{'Wind + wave' if same_file else key.title()} file — {Path(paths[key]).name}", expanded=True):
-            c1, c2 = st.columns(2)
-            c1.markdown("**Dimensions**")
-            c1.dataframe(pd.DataFrame({"size": dict(ds.sizes)}), width="stretch")
-            g = grids.get(key, grids["wind"])
-            c2.markdown("**Spatial coverage**")
-            c2.dataframe(pd.DataFrame({
-                "value": [g["lat"], g["lon"], f"{g['points'].latitude.min():.4f} → {g['points'].latitude.max():.4f}",
-                          f"{g['points'].longitude.min():.4f} → {g['points'].longitude.max():.4f}",
-                          f"{len(g['points']):,}"]},
-                index=["lat name", "lon name", "lat range", "lon range", "grid cells"]), width="stretch")
-            st.markdown("**Data variables**")
-            st.dataframe(pd.DataFrame([{
-                "variable": n, "dims": ", ".join(da.dims), "shape": str(da.shape),
-                "units": da.attrs.get("units", ""), "long_name": da.attrs.get("long_name", "")}
-                for n, da in ds.data_vars.items()]), width="stretch", hide_index=True)
-            if ds.attrs:
-                st.markdown("**Global attributes**")
-                st.json({k: str(v) for k, v in ds.attrs.items()}, expanded=False)
-
-# ---- Map selection ------------------------------------------------------------------
-with tab_map:
-    c1, c2, c3, c4 = st.columns([1.4, 1, 1, 1])
-    sel_mode = c1.radio("Click mode", ["Single point (replace)", "Multiple points (add)"], horizontal=True)
-    show_grid = c2.checkbox("Show grid points", True)
-    max_pts = c3.number_input("Max grid points drawn", 200, 20000, 2000, step=500)
-    if c4.button("🗑️ Clear all points", width="stretch"):
-        ss.points = []
-        st.rerun()
-
-    m = make_folium_map(grids, ss.points, show_grid=show_grid, max_pts=int(max_pts))
-    out = st_folium(m, height=560, use_container_width=True,
-                    returned_objects=["last_clicked", "last_object_clicked"], key="selmap")
-
-    click = None
-    if out:
-        click = out.get("last_clicked") or None
-        obj = out.get("last_object_clicked")
-        if obj and (click is None):
-            click = obj
-    if click and click.get("lat") is not None:
-        sig = (round(click["lat"], 7), round(click["lng"], 7))
-        if sig != ss.last_click:
-            ss.last_click = sig
-            add_point(click["lat"], click["lng"], grids, sel_mode)
+# ==================================================================================
+# PAGE 1 — map (left, square) + file info (right)
+# ==================================================================================
+with page1:
+    left, right = st.columns([1, 1], gap="large")
+    with left:
+        c1, c2, c3 = st.columns([1.3, 1, 1])
+        sel_mode = c1.radio("Click mode", ["Single", "Multiple"], horizontal=True,
+                            help="Single replaces the point on each click; Multiple adds points (max 10).")
+        show_grid = c2.checkbox("Show grid", True)
+        if c3.button("🗑️ Clear points", width="stretch"):
+            ss.points = []
             st.rerun()
-
-    with st.expander("➕ Or add a point by coordinates"):
-        a, b, c = st.columns([1, 1, 1])
-        mlat = a.number_input("Latitude", -90.0, 90.0, float(grids["wind" if "wind" in grids else "wave"]["points"].latitude.mean()), format="%.5f")
-        mlon = b.number_input("Longitude", -180.0, 360.0, float(grids["wind" if "wind" in grids else "wave"]["points"].longitude.mean()), format="%.5f")
-        c.write("")
-        if c.button("Add point", width="stretch"):
-            add_point(mlat, mlon, grids, sel_mode)
-            st.rerun()
-
-    if ss.points:
-        st.markdown("#### Selected points")
-        for idx, p in enumerate(list(ss.points)):
-            cols = st.columns([0.4, 3, 3, 0.8])
-            cols[0].markdown(f"<div style='width:18px;height:18px;border-radius:50%;background:{p['color']};"
-                             f"border:2px solid #333;margin-top:8px'></div>", unsafe_allow_html=True)
-            w = p.get("wind")
-            wv = p.get("wave")
-            cols[1].markdown(f"**{p['name']}** · clicked {p['click_lat']:.4f}, {p['click_lon']:.4f}"
-                             + (f"  \n💨 grid {w['lat']:.4f}, {w['lon']:.4f} · (j,i)=({w['grid_j']},{w['grid_i']}) · {w['dist_km']:.2f} km" if w else ""))
-            cols[2].markdown(f"&nbsp;  \n🌊 grid {wv['lat']:.4f}, {wv['lon']:.4f} · (j,i)=({wv['grid_j']},{wv['grid_i']}) · {wv['dist_km']:.2f} km"
-                             if wv else ("&nbsp;  \n🌊 same cell as wind" if same_file else ""))
-            if cols[3].button("Remove", key=f"rm_{p['name']}"):
-                ss.points.pop(idx)
+        m = make_folium_map(grids, ss.points, show_grid=show_grid, max_pts=2000)
+        out = st_folium(m, height=620, use_container_width=True,
+                        returned_objects=["last_clicked", "last_object_clicked"], key="selmap")
+        click = None
+        if out:
+            click = out.get("last_clicked") or out.get("last_object_clicked")
+        if click and click.get("lat") is not None:
+            sig = (round(click["lat"], 7), round(click["lng"], 7))
+            if sig != ss.last_click:
+                ss.last_click = sig
+                add_point(click["lat"], click["lng"], grids, sel_mode)
                 st.rerun()
-    else:
-        st.info("Click anywhere on the map: the nearest NetCDF grid cell will be selected.")
+        st.caption("Click the map: the nearest NetCDF grid cell is selected. Wind grid = blue, wave grid = teal.")
+
+    with right:
+        st.subheader("📍 Selected points")
+        if ss.points:
+            for idx, p in enumerate(list(ss.points)):
+                cols = st.columns([0.25, 4, 0.9])
+                cols[0].markdown(f"<div style='width:16px;height:16px;border-radius:50%;background:{p['color']};"
+                                 f"border:2px solid #333;margin-top:10px'></div>", unsafe_allow_html=True)
+                lines = [f"**{p['name']}** — clicked {p['click_lat']:.4f}, {p['click_lon']:.4f}"]
+                for key, icon in (("wind", "💨"), ("wave", "🌊")):
+                    if key in p:
+                        q = p[key]
+                        lines.append(f"{icon} {q['lat']:.4f}, {q['lon']:.4f} · (j,i)=({q['grid_j']},{q['grid_i']}) · "
+                                     f"{q['dist_km']:.2f} km")
+                cols[1].markdown("  \n".join(lines))
+                if cols[2].button("✖", key=f"rm_{p['name']}", help=f"Remove {p['name']}"):
+                    ss.points.pop(idx)
+                    st.rerun()
+        else:
+            st.info("No point selected yet — click on the map.")
+        with st.expander("➕ Add a point by coordinates"):
+            ref_pts = grids["wind" if "wind" in grids else "wave"]["points"]
+            a, b, c = st.columns([1, 1, 0.8])
+            mlat = a.number_input("Latitude", -90.0, 90.0, float(ref_pts.latitude.mean()), format="%.5f")
+            mlon = b.number_input("Longitude", -180.0, 360.0, float(ref_pts.longitude.mean()), format="%.5f")
+            c.write("")
+            if c.button("Add", width="stretch"):
+                add_point(mlat, mlon, grids, sel_mode)
+                st.rerun()
+
+        st.subheader("📄 File info")
+        for key, ds in datasets.items():
+            if same_file and key == "wave":
+                break
+            g = grids.get(key, grids["wind"])
+            label = "Wind + wave" if same_file else key.title()
+            with st.expander(f"{label} — {Path(paths[key]).name}", expanded=True):
+                tdim = next((d for d in ds.dims if time_dim_of(ds[list(ds.data_vars)[0]]) == d), None)
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Grid cells", f"{len(g['points']):,}")
+                m2.metric("Time steps", f"{ds.sizes[tdim]:,}" if tdim else "—")
+                m3.metric("Variables", len(ds.data_vars))
+                info = {
+                    "Latitude": f"{g['points'].latitude.min():.4f} → {g['points'].latitude.max():.4f}  ({g['lat']})",
+                    "Longitude": f"{g['points'].longitude.min():.4f} → {g['points'].longitude.max():.4f}  ({g['lon']})",
+                    "Dimensions": ", ".join(f"{k}={v}" for k, v in ds.sizes.items()),
+                }
+                if tdim:
+                    tv = pd.to_datetime(ds[tdim].values)
+                    info["Period"] = f"{tv.min():%Y-%m-%d %H:%M} → {tv.max():%Y-%m-%d %H:%M}"
+                st.dataframe(pd.DataFrame({"": info}), width="stretch")
+                st.dataframe(pd.DataFrame([{
+                    "variable": n, "dims": ", ".join(da.dims), "units": da.attrs.get("units", ""),
+                    "long_name": da.attrs.get("long_name", "")} for n, da in ds.data_vars.items()]),
+                    width="stretch", hide_index=True)
+                if ds.attrs:
+                    with st.popover("Global attributes"):
+                        st.json({k: str(v) for k, v in ds.attrs.items()})
 
 if not ss.points:
-    for t in (tab_series, tab_rose, tab_loc, tab_export):
+    for t in (page2, page3):
         with t:
-            st.info("Select at least one point on the **🗺️ Select point** tab first.")
+            st.info("Select at least one point on the **🗺️ Data & point selection** page first.")
     st.stop()
 
 
@@ -669,8 +892,8 @@ if not ss.points:
 # Extraction & calculations (cached per point)
 # ----------------------------------------------------------------------------------
 @st.cache_data(show_spinner="Extracting data at the selected point…")
-def compute_point(p_key, wind_cfg, wave_cfg, path_wind, path_wave, wind_cell, wave_cell, sd_wind, sd_wave):
-    frames, notes = [], []
+def compute_point(wind_cfg, wave_cfg, path_wind, path_wave, wind_cell, wave_cell, sd_wind, sd_wave):
+    frames = []
     if wind_cfg and wind_cell:
         j, i = wind_cell
         if wind_cfg["mode"] == "U / V components":
@@ -697,6 +920,16 @@ def compute_point(p_key, wind_cfg, wave_cfg, path_wind, path_wave, wind_cell, wa
     return ts
 
 
+@st.cache_data(show_spinner=False)
+def rose_png_cached(tab, title, cmap):
+    return matplotlib_rose_png(tab, title, cmap)
+
+
+@st.cache_data(show_spinner=False)
+def ts_png_cached(ts, title, color):
+    return timeseries_png(ts, title, color)
+
+
 wind_cfg = None
 if "wind" in datasets:
     if cfg["wind_mode"] == "U / V components" and NONE not in (cfg["wind_u"], cfg["wind_v"]):
@@ -717,11 +950,9 @@ for p in ss.points:
     wcell = (p["wind"]["grid_j"], p["wind"]["grid_i"]) if "wind" in p and "wind" in datasets else None
     vcell = (p[wave_grid_key]["grid_j"], p[wave_grid_key]["grid_i"]) if wave_grid_key in p and "wave" in datasets else None
     try:
-        ts = compute_point(
-            p["name"] + str(p["click_lat"]) + str(p["click_lon"]), wind_cfg, wave_cfg,
-            paths.get("wind"), paths.get("wave"), wcell, vcell,
-            grids["wind"]["spatial_dims"] if "wind" in grids else None,
-            grids[wave_grid_key]["spatial_dims"] if wave_cfg else None)
+        ts = compute_point(wind_cfg, wave_cfg, paths.get("wind"), paths.get("wave"), wcell, vcell,
+                           grids["wind"]["spatial_dims"] if "wind" in grids else None,
+                           grids[wave_grid_key]["spatial_dims"] if wave_cfg else None)
     except Exception as e:
         st.error(f"{p['name']}: extraction failed — {e}")
         continue
@@ -740,109 +971,135 @@ def site_title(kind, p):
     return f"{kind} rose — {p['name']} ({p['lat']:.4f}°, {p['lon']:.4f}°)"
 
 
-# ---- Time series ------------------------------------------------------------------
-with tab_series:
-    names = [r["name"] for r in results]
-    pick = st.selectbox("Point", names, key="ts_pick")
+def point_meta():
+    meta = []
+    for p in ss.points:
+        row = {"Point": p["name"], "Clicked lat": p["click_lat"], "Clicked lon": p["click_lon"]}
+        for key in ("wind", "wave"):
+            if key in p:
+                q = p[key]
+                row.update({f"{key} grid lat": q["lat"], f"{key} grid lon": q["lon"], f"{key} grid j": q["grid_j"],
+                            f"{key} grid i": q["grid_i"], f"{key} distance (km)": round(q["dist_km"], 3)})
+        row["Wind file"] = Path(paths["wind"]).name if "wind" in paths else ""
+        row["Wave file"] = Path(paths["wave"]).name if "wave" in paths else ""
+        meta.append(row)
+    return meta
+
+
+# ==================================================================================
+# PAGE 2 — time series (left) + roses (right) + exports
+# ==================================================================================
+with page2:
+    top = st.columns([1, 3])
+    pick = top[0].selectbox("Point", [r["name"] for r in results], key="ts_pick")
     r = next(x for x in results if x["name"] == pick)
     ts = r["timeseries"]
-    st.caption(f"{len(ts):,} time steps · {ts.index.min()} → {ts.index.max()}")
-    stats = ts.describe(percentiles=[.05, .25, .5, .75, .95]).T
-    st.dataframe(stats.style.format("{:.3f}"), width="stretch")
+    top[1].markdown(f"<div style='padding-top:32px'>{len(ts):,} time steps · "
+                    f"{ts.index.min():%Y-%m-%d %H:%M} → {ts.index.max():%Y-%m-%d %H:%M} · "
+                    f"grid point {r['point']['lat']:.4f}°, {r['point']['lon']:.4f}°</div>", unsafe_allow_html=True)
 
-    plots = [("wind_speed (m/s)", "Wind speed (m/s)", "wind_dir_from (deg)"),
-             ("wave_Hs (m)", "Significant wave height (m)", "wave_dir_from (deg)")]
-    for col, label, dcol in plots:
-        if col not in ts:
-            continue
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(x=ts.index, y=ts[col], name=label, line=dict(width=1, color=r["point"]["color"])))
-        fig.add_trace(go.Scatter(x=ts.index, y=ts[dcol], name="Direction from (°)", yaxis="y2", mode="markers",
-                                 marker=dict(size=2, color="#888"), visible="legendonly"))
-        fig.update_layout(title=f"{label} — {pick}", height=360, hovermode="x unified",
-                          yaxis=dict(title=label), yaxis2=dict(title="Direction (°)", overlaying="y", side="right",
-                                                               range=[0, 360], showgrid=False),
-                          legend=dict(orientation="h", y=1.12), margin=dict(t=70, b=30))
-        fig.update_xaxes(rangeslider_visible=True)
-        st.plotly_chart(fig, width="stretch")
-    with st.expander("Data table"):
-        st.dataframe(ts, width="stretch")
-
-# ---- Roses --------------------------------------------------------------------------
-with tab_rose:
-    pick = st.selectbox("Point", [r["name"] for r in results], key="rose_pick")
-    r = next(x for x in results if x["name"] == pick)
-    c1, c2 = st.columns(2)
-    for col, kind, scale, cmap in ((c1, "wind", wind_scale, wind_scale), (c2, "wave", wave_scale, wave_scale)):
-        tab = r.get(f"{kind}_table")
-        with col:
-            if tab is None:
-                st.info(f"No {kind} data for this point.")
+    left, right = st.columns([1.25, 1], gap="large")
+    with left:
+        st.markdown("#### 📈 Time series")
+        for col, label, dcol in (("wind_speed (m/s)", "Wind speed (m/s)", "wind_dir_from (deg)"),
+                                 ("wave_Hs (m)", "Significant wave height Hs (m)", "wave_dir_from (deg)")):
+            if col not in ts:
                 continue
-            st.plotly_chart(plotly_rose(tab, site_title(kind.title(), r["point"]), scale), width="stretch")
-            st.caption(f"N = {r[f'{kind}_n']:,} valid samples · direction = coming FROM · {nsector} sectors")
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=ts.index, y=ts[col], name=label, line=dict(width=1, color=r["point"]["color"])))
+            fig.add_trace(go.Scatter(x=ts.index, y=ts[dcol], name="Direction from (°)", yaxis="y2", mode="markers",
+                                     marker=dict(size=2, color="#888"), visible="legendonly"))
+            fig.update_layout(height=330, hovermode="x unified",
+                              yaxis=dict(title=label),
+                              yaxis2=dict(title="Direction (°)", overlaying="y", side="right", range=[0, 360], showgrid=False),
+                              legend=dict(orientation="h", x=0, y=1.02, xanchor="left", yanchor="bottom"),
+                              margin=dict(t=30, b=20, l=10, r=10))
+            fig.update_xaxes(rangeslider_visible=True, rangeslider_thickness=0.08)
+            st.plotly_chart(fig, width="stretch")
+        st.markdown("**Statistics**")
+        stats = ts.describe(percentiles=[.05, .5, .95]).drop("count")
+        st.dataframe(stats.style.format("{:.2f}"), width="stretch")
+
+    with right:
+        st.markdown("#### 🌹 Roses")
+        for kind, scale in (("wind", wind_scale), ("wave", wave_scale)):
+            tab = r.get(f"{kind}_table")
+            if tab is None:
+                continue
+            fig = plotly_rose(tab, site_title(kind.title(), r["point"]), scale)
+            fig.update_layout(height=430, margin=dict(l=30, r=30, t=60, b=30),
+                              legend=dict(x=1.0, y=0.5, font=dict(size=10)))
+            st.plotly_chart(fig, width="stretch")
+            st.caption(f"N = {r[f'{kind}_n']:,} samples · direction coming FROM · {nsector} sectors")
             with st.expander(f"{kind.title()} frequency table (%)"):
-                st.dataframe(tab.style.format("{:.2f}").background_gradient(cmap="Blues", subset=["Total %"]),
-                             width="stretch")
+                st.dataframe(tab.style.format("{:.2f}"), width="stretch")
 
-# ---- Location map -------------------------------------------------------------------
-with tab_loc:
-    st.markdown("Interactive map whose legend lists **only the selected points**. "
-                "Use the 📷 camera icon (top-right of the map) to save it as PNG.")
-    show_grid_loc = st.checkbox("Show grid points in the background (not in legend)", False)
-    fig_loc = plotly_location_map(ss.points, grids, show_grid_loc)
-    st.plotly_chart(fig_loc, width="stretch",
-                    config={"toImageButtonOptions": {"format": "png", "filename": "selected_points_map", "scale": 3}})
-    loc_df = pd.DataFrame([{"Point": p["name"], "Latitude": round(p["lat"], 5), "Longitude": round(p["lon"], 5)} for p in ss.points])
-    st.dataframe(loc_df, hide_index=True, width="stretch")
+    # ---- Exports ----------------------------------------------------------------
+    st.divider()
+    st.markdown("#### ⬇️ Export")
+    tag = f"{r['name']}_{r['point']['lat']:.4f}_{r['point']['lon']:.4f}"
+    with st.spinner("Preparing export files…"):
+        for x in results:
+            for kind, scale in (("wind", wind_scale), ("wave", wave_scale)):
+                if x.get(f"{kind}_table") is not None:
+                    x[f"{kind}_png"] = rose_png_cached(x[f"{kind}_table"], site_title(kind.title(), x["point"]), mpl_cmap(scale))
+        ts_png = ts_png_cached(ts, f"Time series — {r['name']} ({r['point']['lat']:.4f}°, {r['point']['lon']:.4f}°)",
+                               r["point"]["color"])
+        xlsx = build_excel(results, point_meta())
+    e1, e2, e3, e4, e5 = st.columns(5)
+    if r.get("wind_png"):
+        e1.download_button("🌬️ Wind rose PNG", r["wind_png"], f"wind_rose_{tag}.png", "image/png", width="stretch")
+    if r.get("wave_png"):
+        e2.download_button("🌊 Wave rose PNG", r["wave_png"], f"wave_rose_{tag}.png", "image/png", width="stretch")
+    e3.download_button("📈 Time series PNG", ts_png, f"timeseries_{tag}.png", "image/png", width="stretch")
+    e4.download_button("📊 Excel (all points)", xlsx, f"wind_wave_rose_{'_'.join(x['name'] for x in results)}.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", width="stretch")
+    e5.download_button("🧾 CSV time series", ts.to_csv().encode(), f"timeseries_{tag}.csv", "text/csv", width="stretch")
+    st.caption("Excel sheets: Points · <P>_timeseries (U, V, speed, direction, Hs, wave direction) · "
+               "<P>_wind_rose / <P>_wave_rose (frequency % + rose image), for every selected point.")
+    with st.expander("Preview export images"):
+        pc = st.columns(3)
+        if r.get("wind_png"):
+            pc[0].image(r["wind_png"], width="stretch")
+        if r.get("wave_png"):
+            pc[1].image(r["wave_png"], width="stretch")
+        pc[2].image(ts_png, width="stretch")
 
-# ---- Export -------------------------------------------------------------------------
-with tab_export:
-    st.markdown("### Downloads")
-    with st.spinner("Preparing files…"):
-        for r in results:
-            for kind, cmap in (("wind", wind_scale.lower() if wind_scale.lower() in plt.colormaps() else "viridis"),
-                               ("wave", wave_scale.lower() if wave_scale.lower() in plt.colormaps() else "Blues")):
-                if r.get(f"{kind}_table") is not None:
-                    cm = {"blues": "Blues", "ylgnbu": "YlGnBu"}.get(cmap.lower(), cmap)
-                    r[f"{kind}_png"] = matplotlib_rose_png(r[f"{kind}_table"], site_title(kind.title(), r["point"]), cm)
+# ==================================================================================
+# PAGE 3 — Mapping: north arrow, legend (selected points only), scale bar, rose overlay
+# ==================================================================================
+with page3:
+    ctrl, fig_col = st.columns([1, 2.6], gap="large")
+    with ctrl:
+        st.markdown("#### Map settings")
+        kinds = [k for k in ("wind", "wave") if any(x.get(f"{k}_table") is not None for x in results)]
+        kind = st.radio("Rose overlay", kinds, format_func=lambda k: f"{k.title()} rose", horizontal=True)
+        style = st.selectbox("Basemap", list(BASEMAPS), index=0)
+        default_pad = 30.0
+        if len(results) > 1:
+            lats = [x["point"]["lat"] for x in results]
+            lons = [x["point"]["lon"] for x in results]
+            default_pad = float(np.clip(max(np.ptp(lats), np.ptp(lons)) * 111 * 0.35, 10, 500))
+        pad_km = st.slider("Margin around points (km)", 2.0, 500.0, round(default_pad), step=1.0)
+        rose_size = st.slider("Rose size", 0.08, 0.40, 0.22 if len(results) == 1 else 0.16, step=0.01)
+        opacity = st.slider("Rose opacity", 0.3, 1.0, 0.9, step=0.05)
+        show_grid_m = st.checkbox("Show grid cells (not in legend)", False)
+        title = st.text_input("Map title", f"{kind.title()} rose at selected location{'s' if len(results) > 1 else ''}")
+        dpi = st.select_slider("Export resolution (dpi)", [150, 200, 300, 400], value=300)
 
-        meta = []
-        for p in ss.points:
-            row = {"Point": p["name"], "Clicked lat": p["click_lat"], "Clicked lon": p["click_lon"]}
-            for key in ("wind", "wave"):
-                if key in p:
-                    q = p[key]
-                    row.update({f"{key} grid lat": q["lat"], f"{key} grid lon": q["lon"], f"{key} grid j": q["grid_j"],
-                                f"{key} grid i": q["grid_i"], f"{key} distance (km)": round(q["dist_km"], 3)})
-            row["Wind file"] = Path(paths["wind"]).name if "wind" in paths else ""
-            row["Wave file"] = Path(paths["wave"]).name if "wave" in paths else ""
-            meta.append(row)
-        xlsx = build_excel(results, meta)
-
-    tag = "_".join(r["name"] for r in results)
-    st.download_button("📊 Excel — time series, rose tables & rose images", xlsx,
-                       file_name=f"wind_wave_rose_{tag}.xlsx", type="primary",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    st.caption("Sheets: Points · <P>_timeseries (U, V, speed, direction, Hs, wave direction) · "
-               "<P>_wind_rose / <P>_wave_rose (frequency % with the rose image).")
-
-    export_map = make_folium_map(grids, ss.points, show_grid=False,
-                                 center=[float(np.mean([p['lat'] for p in ss.points])),
-                                         float(np.mean([((p['lon'] + 180) % 360) - 180 for p in ss.points]))], zoom=7)
-    st.download_button("🗺️ Interactive HTML map (selected points only)", export_map.get_root().render().encode(),
-                       file_name="selected_points_map.html", mime="text/html")
-
-    st.markdown("#### Rose images (PNG)")
-    for r in results:
-        cols = st.columns(2)
-        for col, kind in zip(cols, ("wind", "wave")):
-            png = r.get(f"{kind}_png")
-            if png:
-                col.image(png, caption=site_title(kind.title(), r["point"]), width="stretch")
-                col.download_button(f"Download {kind} rose {r['name']}", png,
-                                    file_name=f"{kind}_rose_{r['name']}_{r['point']['lat']:.4f}_{r['point']['lon']:.4f}.png",
-                                    mime="image/png", key=f"dl_{kind}_{r['name']}")
-        csv = r["timeseries"].to_csv().encode()
-        st.download_button(f"CSV time series {r['name']}", csv, file_name=f"timeseries_{r['name']}.csv",
-                           mime="text/csv", key=f"csv_{r['name']}")
+    with fig_col:
+        with st.spinner("Drawing map…"):
+            figm = make_map_figure(results, grids, kind, style, rose_size, pad_km, title,
+                                   mpl_cmap(wind_scale if kind == "wind" else wave_scale), show_grid_m, opacity)
+            pdf = io.BytesIO()
+            figm.savefig(pdf, format="pdf", bbox_inches="tight", facecolor="white")
+            map_png = fig_to_png(figm, dpi=dpi)
+        st.image(map_png, width="stretch")
+        d1, d2, d3 = st.columns(3)
+        d1.download_button("🖼️ Map PNG", map_png, f"{kind}_rose_map.png", "image/png", type="primary", width="stretch")
+        d2.download_button("📄 Map PDF", pdf.getvalue(), f"{kind}_rose_map.pdf", "application/pdf", width="stretch")
+        export_map = make_folium_map(grids, ss.points, show_grid=False,
+                                     center=[float(np.mean([p['lat'] for p in ss.points])),
+                                             float(np.mean([((p['lon'] + 180) % 360) - 180 for p in ss.points]))], zoom=7)
+        d3.download_button("🌐 Interactive HTML map", export_map.get_root().render().encode(),
+                           "selected_points_map.html", "text/html", width="stretch")
