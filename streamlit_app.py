@@ -390,8 +390,11 @@ def build_excel(results, meta_rows):
 # ----------------------------------------------------------------------------------
 R_EARTH = 6378137.0
 BASEMAPS = {
-    "CARTO Light": ("https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
-                    "© OpenStreetMap contributors © CARTO"),
+    # All sources below are free and need NO API key.
+    "Esri Light Gray": ("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+                        "Basemap © Esri, HERE, Garmin, OpenStreetMap contributors"),
+    "Esri Topographic": ("https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
+                         "Basemap © Esri, HERE, Garmin, OpenStreetMap contributors"),
     "OpenStreetMap": ("https://tile.openstreetmap.org/{z}/{x}/{y}.png", "© OpenStreetMap contributors"),
     "Esri Satellite": ("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
                        "Imagery © Esri, Maxar, Earthstar Geographics"),
