@@ -594,6 +594,90 @@ def boundary_features(gj):
     return out
 
 
+NE_COUNTRIES = ("https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/"
+                "ne_50m_admin_0_countries.geojson")
+
+
+@st.cache_data(show_spinner="Loading world country outlines…", ttl=30 * 24 * 3600)
+def country_index():
+    """[(ISO3, lon_min, lon_max, lat_min, lat_max, rings)] from Natural Earth 1:50m countries."""
+    import json
+    gj = json.loads(fetch_url(NE_COUNTRIES, timeout=60))
+    out = []
+    for props, rings, _ in boundary_features(gj):
+        iso = props.get("ISO_A3")
+        if not iso or iso == "-99":
+            iso = props.get("ADM0_A3") or props.get("SOV_A3")
+        allp = np.vstack(rings)
+        out.append((iso, allp[:, 0].min(), allp[:, 0].max(), allp[:, 1].min(), allp[:, 1].max(), rings))
+    return out
+
+
+def countries_in_extent(extent):
+    lat0, lat1, lon0, lon1 = extent
+    found = []
+    for iso, x0, x1, y0, y1, rings in country_index():
+        if x1 < lon0 or x0 > lon1 or y1 < lat0 or y0 > lat1:
+            continue
+        hit = any(((r[:, 0] >= lon0) & (r[:, 0] <= lon1) & (r[:, 1] >= lat0) & (r[:, 1] <= lat1)).any() for r in rings)
+        if not hit:  # map area may lie completely inside a big country
+            from matplotlib.path import Path as MplPath
+            c = ((lon0 + lon1) / 2, (lat0 + lat1) / 2)
+            hit = any(MplPath(r).contains_point(c) for r in rings if len(r) > 2)
+        if hit and iso not in found:
+            found.append(iso)
+    return found
+
+
+def _name_of(props):
+    for k in ("name", "Name", "NAME", "title", "label", "Label", "shapeName", "NAMA", "nama"):
+        if props.get(k) not in (None, ""):
+            return str(props[k])
+    return next((str(v) for v in props.values() if isinstance(v, str) and v), "")
+
+
+@st.cache_data(show_spinner="Reading points…")
+def read_poi_upload(data: bytes, name: str) -> pd.DataFrame:
+    """Points from KML / KMZ / zipped shapefile / GeoJSON / CSV → DataFrame(Name, Lat, Lon)."""
+    import json
+    import xml.etree.ElementTree as ET
+    import zipfile
+    low = name.lower()
+    rows = []
+    if low.endswith((".kml", ".kmz")):
+        if low.endswith(".kmz"):
+            z = zipfile.ZipFile(io.BytesIO(data))
+            data = z.read(next(n for n in z.namelist() if n.lower().endswith(".kml")))
+        root = ET.fromstring(data)
+        for pm in root.iter():
+            if not pm.tag.endswith("Placemark"):
+                continue
+            nm = next((e.text for e in pm if e.tag.endswith("name")), "") or ""
+            for pt in pm.iter():
+                if pt.tag.endswith("Point"):
+                    coords = next((e.text for e in pt.iter() if e.tag.endswith("coordinates")), None)
+                    if coords:
+                        lon, lat = [float(c) for c in coords.strip().split(",")[:2]]
+                        rows.append({"Name": nm.strip(), "Lat": lat, "Lon": lon})
+    elif low.endswith(".csv"):
+        df = pd.read_csv(io.BytesIO(data))
+        cols = {c.lower().strip(): c for c in df.columns}
+        la = next(cols[c] for c in ("lat", "latitude", "y") if c in cols)
+        lo = next(cols[c] for c in ("lon", "lng", "long", "longitude", "x") if c in cols)
+        nm = next((cols[c] for c in ("name", "label", "title", "id", "station") if c in cols), None)
+        for _, r in df.iterrows():
+            rows.append({"Name": str(r[nm]) if nm else "", "Lat": float(r[la]), "Lon": float(r[lo])})
+    else:
+        gj = read_boundary_upload(data, name)
+        for f in gj.get("features", []):
+            g = f.get("geometry") or {}
+            pts = [g["coordinates"]] if g.get("type") == "Point" else (
+                g["coordinates"] if g.get("type") == "MultiPoint" else [])
+            for c in pts:
+                rows.append({"Name": _name_of(f.get("properties") or {}), "Lat": float(c[1]), "Lon": float(c[0])})
+    return pd.DataFrame(rows, columns=["Name", "Lat", "Lon"])
+
+
 def ring_area(r):
     x, y = r[:, 0], r[:, 1]
     return 0.5 * np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)
@@ -643,14 +727,14 @@ def draw_scale_bar(ax, lat_c, xmin, xmax, y_frac=0.55, right=True, inside_box=Fa
     width_km = (xmax - xmin) / 1000 * np.cos(np.radians(lat_c))
     L = nice_length(width_km * 0.2)
     L_m = L * 1000 / np.cos(np.radians(lat_c))
-    x1 = xmax - 0.07 * (xmax - xmin) if right else xmin + 0.05 * (xmax - xmin) + L_m
+    x1 = xmax - 0.05 * (xmax - xmin) if right else xmin + 0.04 * (xmax - xmin) + L_m
     x0 = x1 - L_m
     y_lo, y_hi = (0, 1) if ymin is None else (ymin, ymax)
     span = y_hi - y_lo
     y = y_lo + y_frac * span
     h = 0.07 * span if ymin is None else 0.012 * span
     if inside_box:
-        ax.add_patch(Rectangle((x0 - 0.02 * (xmax - xmin), y - 3.2 * h), L_m + 0.07 * (xmax - xmin), 5.0 * h,
+        ax.add_patch(Rectangle((x0 - 0.02 * (xmax - xmin), y - 3.6 * h), L_m + 0.04 * (xmax - xmin), 6.4 * h,
                                facecolor="white", edgecolor="none", alpha=0.85, zorder=40))
     for k in range(4):
         for row in range(2):
@@ -875,6 +959,10 @@ def make_report_map(rose_items, opts, layers, boundary):
 
     if opts["north"] != "Hidden":
         draw_north_arrow(ax, fig, opts["north"])
+    if opts.get("scale_pos", "lower right") != "Hidden":
+        sp = opts.get("scale_pos", "lower right")
+        draw_scale_bar(ax, lat_c, xmin, xmax, y_frac=0.93 if sp.startswith("upper") else 0.075,
+                       right=sp.endswith("right"), inside_box=True, ymin=ymin, ymax=ymax)
 
     # Bottom legend bar (map key + scale bar + credits), like a report layout
     if opts["bottom_legend"]:
@@ -894,12 +982,10 @@ def make_report_map(rose_items, opts, layers, boundary):
             strip.legend(handles=legend_handles, loc="center left", bbox_to_anchor=(0.085, 0.5),
                          ncol=min(len(legend_handles), opts.get("legend_cols", 4)), frameon=False, fontsize=10,
                          handlelength=2.2, columnspacing=1.6)
-        draw_scale_bar(strip, lat_c, xmin, xmax, y_frac=0.55)
         if attribution:
             strip.text(0.995, 0.04, attribution, transform=strip.transAxes, ha="right", va="bottom",
                        fontsize=6.5, color="#444")
     else:
-        draw_scale_bar(ax, lat_c, xmin, xmax, y_frac=0.07, right=True, inside_box=True, ymin=ymin, ymax=ymax)
         if attribution:
             fig.text(0.8 / fig_w + map_w / fig_w, 0.1 / fig_h, attribution, ha="right", va="bottom", fontsize=7, color="#444")
 
@@ -1484,6 +1570,23 @@ with page3:
                                      "ShowLabel": st.column_config.CheckboxColumn("Label", default=True),
                                      "InLegend": st.column_config.CheckboxColumn("Legend", default=False)})
             poi_font = st.slider("POI label size", 6, 16, 9)
+            pf = st.file_uploader("Drag & drop points: KML, KMZ, zipped SHP, GeoJSON or CSV",
+                                  type=["kml", "kmz", "zip", "geojson", "json", "csv"], key=f"poi_up_{v}")
+            if pf is not None:
+                try:
+                    new = read_poi_upload(pf.getvalue(), pf.name)
+                except Exception as e:
+                    new = None
+                    st.error(f"Could not read {pf.name}: {e}")
+                if new is not None and len(new):
+                    new = new.assign(Marker="● circle", Color="#d62728", Size=9.0, ShowLabel=True, InLegend=False)
+                    ss.layer_poi = pd.concat([poi, new], ignore_index=True)[list(LAYER_COLUMNS["poi"])]
+                    ss.layers_ver += 1
+                    st.rerun()
+                elif new is not None:
+                    st.warning("No point features found in that file (lines/polygons are skipped).")
+            st.caption("Points are added to the table above, where you can edit name, marker, colour and legend. "
+                       "SHP must be zipped together with .dbf and .shx; coordinates in WGS84 (lat/lon).")
         with st.expander("🔤 Text labels (state names, reach names, …)"):
             st.caption("E.g. 'Selangor' in yellow, size 12, bold + halo; 'Reach 7W' rotated −70°.")
             texts = st.data_editor(ss.layer_text, num_rows="dynamic", hide_index=True, width="stretch", key=f"text_{v}",
@@ -1508,18 +1611,39 @@ with page3:
 
         # ---------------- Administrative boundaries ----------------
         with st.expander("🏛️ Administrative boundaries"):
-            bsrc = st.radio("Source", ["None", "Online (geoBoundaries)", "Upload file"], horizontal=True,
-                            help="Online: free geoBoundaries.org data (ADM1 = state/province, ADM2 = district). "
-                                 "Upload: GeoJSON, or a zipped shapefile (.zip with .shp/.dbf/.shx) in WGS84 lat/lon.")
+            bsrc = st.radio("Source", ["None", "Auto (from map area)", "Online by country code", "Upload file"],
+                            horizontal=True,
+                            help="Auto: finds the countries inside the map area and downloads their boundaries "
+                                 "from geoBoundaries.org (free, no key). Upload: GeoJSON or zipped shapefile (WGS84).")
             features = None
-            if bsrc == "Online (geoBoundaries)":
-                a, b = st.columns(2)
-                iso = a.text_input("Country ISO3 code", "MYS", help="MYS Malaysia, IDN Indonesia, SGP Singapore, THA…")
-                level = b.selectbox("Level", ["ADM1", "ADM2", "ADM0"], index=0)
+            if bsrc == "Auto (from map area)":
+                level = st.selectbox("Level", ["ADM1", "ADM2", "ADM0"], index=0,
+                                     format_func=lambda l: {"ADM0": "ADM0 — country", "ADM1": "ADM1 — state / province",
+                                                            "ADM2": "ADM2 — district"}[l])
                 try:
-                    features = boundary_features(fetch_geoboundaries(iso.strip(), level))
+                    isos = countries_in_extent(extent)
+                    if not isos:
+                        st.info("No country found inside the map area (open sea).")
+                    else:
+                        st.caption("Countries in map area: " + ", ".join(isos))
+                        features = []
+                        for iso in isos:
+                            try:
+                                features += boundary_features(fetch_geoboundaries(iso, level))
+                            except Exception as e:
+                                st.warning(f"{iso}: boundaries unavailable ({e})")
                 except Exception as e:
-                    st.error(f"Could not download boundaries ({e}). Check the ISO3 code or upload a file instead.")
+                    st.error(f"Could not detect countries ({e}). Use 'Online by country code' or upload a file.")
+            elif bsrc == "Online by country code":
+                a, b = st.columns(2)
+                iso = a.text_input("Country ISO3 code(s)", "MYS", help="Comma-separated, e.g. MYS, IDN, SGP, THA")
+                level = b.selectbox("Level", ["ADM1", "ADM2", "ADM0"], index=0)
+                features = []
+                for code in [c.strip() for c in iso.split(",") if c.strip()]:
+                    try:
+                        features += boundary_features(fetch_geoboundaries(code, level))
+                    except Exception as e:
+                        st.error(f"{code}: could not download boundaries ({e}).")
             elif bsrc == "Upload file":
                 bf = st.file_uploader("Boundary file", type=["geojson", "json", "zip"])
                 if bf:
@@ -1567,6 +1691,8 @@ with page3:
             legend_cols = st.slider("Legend columns", 1, 6, 4)
             north = st.selectbox("North arrow", ["lower left", "lower right", "upper left", "upper right", "Hidden"],
                                  index=3)
+            scale_pos = st.selectbox("Scale bar (inside map)", ["lower right", "lower left", "upper left",
+                                                                 "upper right", "Hidden"], index=0)
             fig_width = st.slider("Figure width (inches)", 8.0, 16.0, 12.0, 0.5)
             dpi = st.select_slider("Export resolution (dpi)", [150, 200, 300, 400], value=300)
 
@@ -1604,7 +1730,8 @@ with page3:
                 rose_outline=rose_outline, show_calm_text=show_calm_text, calm_font=calm_font,
                 class_title=class_title, class_legend=class_legend, label_font=label_font, label_color=label_color,
                 label_box=label_box, label_halo=label_halo, poi_font=poi_font, bottom_legend=bottom_legend,
-                points_in_legend=points_in_legend, legend_cols=legend_cols, north=north, fig_width=fig_width)
+                points_in_legend=points_in_legend, legend_cols=legend_cols, north=north, fig_width=fig_width,
+                scale_pos=scale_pos)
     layers = {"poi": poi, "text": texts, "lines": lines}
 
     with fig_col:
