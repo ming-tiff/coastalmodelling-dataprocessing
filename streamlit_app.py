@@ -1403,7 +1403,7 @@ with page1:
         for key, ds in datasets.items():
             if same_file and key == "wave":
                 break
-            g = grids.get(key, grids["wind"])
+            g = grids.get(key) or next(iter(grids.values()))
             label = "Wind + wave" if same_file else key.title()
             with st.expander(f"{label} — {Path(paths[key]).name}", expanded=True):
                 tdim = next((d for d in ds.dims if time_dim_of(ds[list(ds.data_vars)[0]]) == d), None)
